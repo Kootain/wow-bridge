@@ -15,6 +15,7 @@ from wow_domains.auction import (
     AuctionSoldEvent,
     AuctionStatusState,
     BidAuction,
+    BookDepth,
     CommodityLevel,
     ItemKey,
     MarketDumpItem,
@@ -97,6 +98,18 @@ def test_status_maps_daemon_snapshot_and_deltas(auction):
 )
 def test_current_market_house_state(wire, expected):
     assert AuctionStatusState.from_wire(wire).market_house == expected
+
+
+def test_status_session_distinguishes_legacy_state_from_closure(auction):
+    client, _, read = auction
+    client.set_state(NS, "status", {"open": True, "market_house": "horde"})
+    assert read.status.auction_session is None
+    client.set_state(NS, "status", {"open": True, "market_house": "horde", "auction_session": 41})
+    assert read.status.auction_session == 41
+    client.set_state(NS, "status", {"open": False, "market_house": "unknown", "auction_session": 0})
+    assert read.status.auction_session == 0
+    client.set_state(NS, "status", {"open": True, "market_house": "neutral", "auction_session": 42})
+    assert read.status.auction_session == 42
 
 
 def test_one_shot_queries_decode_final_and_paged_rows(auction):
@@ -286,6 +299,7 @@ def test_watch_control_and_typed_notifications(auction):
     client.emit_domain_event("auction.lifecycle", "read", {"kind": "watch_paused", "reason": "busy"})
     assert depth[0].tiers == (PriceTier(900, 6),)
     assert depth[0].levels == ()
+    assert (depth[0].market_house, depth[0].auction_session) == (None, None)
     assert depth[1].listings[0].auction_id == 8
     assert depth[1].listings[0].server_ts is None
     assert depth[2].tiers == depth[0].tiers
@@ -304,6 +318,28 @@ def test_watch_control_and_typed_notifications(auction):
     ]
     assert all(body["auto_interactive"] for _, body in requests)
     assert all(body["cache_policy"] == "refresh" for channel, body in requests if channel == "domain.get")
+
+
+def test_book_depth_keeps_request_scope_after_status_changes(auction):
+    client, _, read = auction
+    depth = []
+    read.on_book_depth(depth.append)
+    client.set_state(NS, "status", {"open": True, "market_house": "neutral", "auction_session": 42})
+    client.emit_stream(NS, "book.depth", [21, 0, 1000, 3, 6, True, [[900, 6]], [
+        [900, 6, 8, 1, ["Trader-Realm"], 60],
+    ], ["horde", 41]])
+    client.emit_stream(NS, "book.depth", [22, 1, 1001, 4, 1, True, [[8, 900, 600, 1, 3, 75]], {}, ["neutral", 42]])
+
+    assert [(frame.market_house, frame.auction_session) for frame in depth] == [("horde", 41), ("neutral", 42)]
+    assert depth[0].levels[0].owners == ("Trader-Realm",)
+    assert depth[1].listings[0].auction_id == 8
+    assert depth[1].listings[0].server_ts is None
+
+
+@pytest.mark.parametrize("scope", [["invalid", 41], ["horde", 0], ["horde", True], ["horde"], {}])
+def test_malformed_book_depth_scope_fails_to_decode(scope):
+    with pytest.raises(ValueError):
+        BookDepth.from_wire([21, 0, 1000, 3, 6, True, [[900, 6]], {}, scope])
 
 
 def test_max_watch_manifest_fits_multipart_uplink(auction):

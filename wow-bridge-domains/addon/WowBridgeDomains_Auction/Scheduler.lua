@@ -305,6 +305,12 @@ function Scheduler:Resume()
     self.read:Lifecycle("watch_resumed")
 end
 
+function Scheduler:AuctionOpened()
+    self.last = {}
+    self.nextAt = GetTime()
+    self:Resume()
+end
+
 function Scheduler:InFlight()
     return self.inflight ~= nil
 end
@@ -364,10 +370,11 @@ function Scheduler:Update()
     local now = GetTime()
     local inflight = self.inflight
     if inflight then
-        local hintExpired = inflight.responseHintAt and now - inflight.responseHintAt >= RESPONSE_GRACE
+        local sameSession = inflight.auctionSession == self.read.auctionSession
+        local hintExpired = sameSession and inflight.responseHintAt and now - inflight.responseHintAt >= RESPONSE_GRACE
         if not hintExpired and now < inflight.deadline then return end
         self:ReleaseRequest()
-        if not hintExpired and inflight.config == self.config and self.read.open then
+        if sameSession and not hintExpired and inflight.config == self.config and self.read.open then
             self:Miss("result_timeout", true)
         end
     end
@@ -382,7 +389,10 @@ function Scheduler:Update()
     local index = self.schedule[cursor]
     local key = config.keys[index]
     local kind = config.items[index].kind
-    local inflight = { config = config, index = index, round = round, deadline = now + QUERY_TIMEOUT }
+    local inflight = {
+        config = config, index = index, round = round, deadline = now + QUERY_TIMEOUT,
+        auctionSession = self.read.auctionSession, marketHouse = self.read.marketHouse,
+    }
     local started, ok, accepted = NS.Operations:SendRead(inflight, function()
         self.lastSentAt = now
         self.nextAt = now + self.intervalSec
@@ -407,12 +417,15 @@ function Scheduler:Event(event, value)
     local inflight = self.inflight
     if not inflight then return end
     local config = inflight.config
+    local sameSession = inflight.auctionSession == self.read.auctionSession
     if event == "AUCTION_HOUSE_THROTTLED_MESSAGE_RESPONSE_RECEIVED" then
-        inflight.responseHintAt = inflight.responseHintAt or GetTime()
+        if sameSession then inflight.responseHintAt = inflight.responseHintAt or GetTime() end
         return
     elseif event == "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED" then
-        self:ReleaseRequest()
-        if config == self.config and self.read.open then self:Miss("throttled_message_dropped", true) end
+        if sameSession then
+            self:ReleaseRequest()
+            if config == self.config and self.read.open then self:Miss("throttled_message_dropped", true) end
+        end
         return
     end
 
@@ -427,7 +440,7 @@ function Scheduler:Event(event, value)
     end
 
     self:ReleaseRequest()
-    if config ~= self.config or not self.read.open then return end
+    if not sameSession or config ~= self.config or not self.read.open then return end
     if WowBridge and WowBridge.GetStats and (WowBridge:GetStats().queuePackets or 0) > MAX_QUEUE_PACKETS then
         self.dropped = self.dropped + 1
         self:MatchedResponse()
@@ -463,8 +476,10 @@ function Scheduler:Event(event, value)
         return
     end
 
-    local payload = { key.itemID, kind, GetServerTime(), inflight.round, total, not not complete, rows }
-    payload[8] = details
+    local payload = {
+        key.itemID, kind, GetServerTime(), inflight.round, total, not not complete, rows, details or {},
+        { inflight.marketHouse, inflight.auctionSession },
+    }
     local queued = self.read.app:Stream("book.depth", payload, { mode = "ordered", priority = "normal" })
     if queued then
         self.pushed = self.pushed + 1

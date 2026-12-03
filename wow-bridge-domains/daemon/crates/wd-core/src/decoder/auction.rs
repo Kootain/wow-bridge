@@ -43,6 +43,9 @@ pub fn decode_auction_status(v: &MpValue) -> Option<AuctionStatusState> {
                 dump_processed: arr.get(8).and_then(mp_to_i64).unwrap_or(0),
                 dump_total: arr.get(9).and_then(mp_to_i64).unwrap_or(0),
                 market_house: arr.get(10).map(|house| decode_market_house(house, open)),
+                auction_session: arr
+                    .get(11)
+                    .map(|session| decode_auction_session(session, open)),
             })
         }
         MpValue::Map(_) => Some(AuctionStatusState {
@@ -80,8 +83,21 @@ pub fn decode_auction_status(v: &MpValue) -> Option<AuctionStatusState> {
             market_house: v.map_get("market_house").map(|house| {
                 decode_market_house(house, v.map_get("open").and_then(mp_to_bool) == Some(true))
             }),
+            auction_session: v.map_get("auction_session").map(|session| {
+                decode_auction_session(
+                    session,
+                    v.map_get("open").and_then(mp_to_bool) == Some(true),
+                )
+            }),
         }),
         _ => None,
+    }
+}
+
+fn decode_auction_session(value: &MpValue, open: bool) -> u64 {
+    match value {
+        MpValue::UInt(session) if open => *session,
+        _ => 0,
     }
 }
 

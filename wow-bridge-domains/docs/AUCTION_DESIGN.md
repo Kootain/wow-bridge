@@ -61,7 +61,7 @@ sdk/python/src/wow_domains/auction/
 
 | 原语 | 通道 | Topic / Method | 所属能力 | 语义特点 |
 |---|---|---|---|---|
-| **`State`** | `FAST` | `status` | `read` | 60Hz 常驻快照（~20 B 位置数组），含开关、限流、盯盘与 dump 冷却 |
+| **`State`** | `FAST` | `status` | `read` | 60Hz 常驻快照，含拍卖行会话、限流、盯盘与 dump 冷却 |
 | **`Stream`** | `DATA` | `book.depth` | `read` | 高频盯盘盘口深度推送（`mode="ordered"`，纯下行） |
 | **`Event`** | `DATA` | `ah.lifecycle` | `read` | AH 打开/关闭、盯盘挂起/恢复/异常通知（`repeat=3`） |
 | **`Event`** | `DATA` | `sold` | `read` | 本角色挂单售出，使用暴雪 `AuctionSold` 通知并兼容本地化售出消息 |
@@ -106,7 +106,7 @@ sdk/python/src/wow_domains/auction/
 
 ### 4.1 实时状态：`State("status")`
 
-固定紧凑位置数组（约 `18–22 B`，稳定在 `FAST` 推荐阈值内）：
+固定位置数组：
 
 ```lua
 -- [flags_mask, owned_count, replicate_cd_sec, watch_cycle_len, watch_cursor, watch_round, busy_op]
@@ -120,9 +120,11 @@ sdk/python/src/wow_domains/auction/
 -- busy_op: 0=idle, 1=dump, 2=scan, 3=owned/bids, 4=trade
 ```
 
-全量快照运行时追加 `[dump_phase, dump_processed, dump_total]`，阶段依次为排队、等游戏回包、处理原生行和发送结果。处理进度以原生挂单行数计。
+第 8 至 10 槽为 `[dump_phase, dump_processed, dump_total]`，阶段依次为排队、等游戏回包、处理原生行和发送结果。处理进度以原生挂单行数计，快照空闲时这三个槽均为 `0`。
 
 第 11 个槽位携带当前拍卖行种类，`0` 表示未知，`1` 表示联盟，`2` 表示部落，`3` 表示中立。Lua 在拍卖行打开时先匹配旧插件的中立子区域，再判断角色阵营。拍卖行关闭或信息无法读取时返回未知。Bridge 解码保持兼容，旧数组缺少该槽位时由 SDK 返回 `None`。
+
+第 12 个槽位为 `auction_session`。同一游戏运行期内，每次打开拍卖行都会生成更大的会话值，关闭时返回 `0`。旧 Bridge 状态缺少该槽位时，SDK 返回 `None`。
 
 ---
 
@@ -220,7 +222,9 @@ Agent 调用 `dump.schedule.start` 时提交 `owner` 和 `mode`。同一所有�
   -- commodity (kind=0): [item_id, 0, server_ts, round_idx, total_qty, complete_flag, [[unit_price, qty], ...]]
   -- item      (kind=1): [item_id, 1, server_ts, round_idx, total_qty, complete_flag, [[auction_id, buyout, bid, qty, time_left, ilvl], ...]]
   ```
-- `include_details=true` 时第八项为明细数组。商品保留前 `top_n` 条原生结果，再按单价排序，同价行保持原生次序及各自的拍卖编号和卖家。单件明细与第七项挂单逐行对应，附带卖家名、最低出价、原生物品签名和可用的剩余秒数。
+- `include_details=true` 时第八项为明细数组，否则第八项留空。商品保留前 `top_n` 条原生结果，再按单价排序，同价行保持原生次序及各自的拍卖编号和卖家。单件明细与第七项挂单逐行对应，附带卖家名、最低出价、原生物品签名和可用的剩余秒数。
+- 第九项是查询发起时的 `[market_house, auction_session]`。关闭拍卖行后，Lua 保留旧盯盘请求的读槽，等到匹配的结果或原请求超时。失效会话的回包会释放读槽，但不会更新价格缓存、改动去重状态或推送给 Agent。新会话会重新建立盘口去重基线。
+- 原生搜索结果事件只提供物品键。旧请求超时且同一物品已发起新请求后，Lua 无法从事件区分极晚到达的旧回包。Agent 以当前 FAST 中的市场和会话校验已推送的数据，处理传输期间的状态切换。
 - `diff_only` 比较原生卖家和拍卖编号。剩余秒数按两次观测之间的经过时间比较，容许 3.5 秒的自然倒计时误差。
 
 #### 辅助方法与事件

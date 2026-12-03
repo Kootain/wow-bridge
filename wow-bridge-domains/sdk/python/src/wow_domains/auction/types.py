@@ -50,6 +50,7 @@ class AuctionStatusState:
     dump_processed: int = 0
     dump_total: int = 0
     market_house: AuctionMarketHouse | None = None
+    auction_session: int | None = None
 
     @classmethod
     def from_wire(cls, data: dict[str, Any] | list[Any] | tuple[Any, ...]) -> Self:
@@ -63,6 +64,10 @@ class AuctionStatusState:
             market_house = "unknown"
             if is_open and value in ("alliance", "horde", "neutral"):
                 market_house = cast(AuctionMarketHouse, value)
+        auction_session: int | None = None
+        if "auction_session" in data:
+            session = data["auction_session"]
+            auction_session = session if is_open and type(session) is int and session > 0 else 0
         return cls(
             open=is_open,
             busy=bool(data.get("busy", False)),
@@ -81,6 +86,7 @@ class AuctionStatusState:
             dump_processed=int(data.get("dump_processed", 0)),
             dump_total=int(data.get("dump_total", 0)),
             market_house=market_house,
+            auction_session=auction_session,
         )
 
 
@@ -418,12 +424,22 @@ class BookDepth:
     listings: tuple[ItemListing, ...] = ()
     seq: int = 0
     levels: tuple[CommodityLevel, ...] = ()
+    market_house: AuctionMarketHouse | None = None
+    auction_session: int | None = None
 
     @classmethod
     def from_wire(cls, data: list[Any] | tuple[Any, ...], *, seq: int = 0) -> Self:
         item_id, kind, server_ts, round_idx, total_qty, complete, rows = data[:7]
         raw_rows = wire_array(rows)
-        details = wire_array(data[7]) if len(data) > 7 else None
+        details = wire_array(data[7]) if len(data) > 7 else ()
+        market_house: AuctionMarketHouse | None = None
+        auction_session: int | None = None
+        if len(data) > 8:
+            house, session = wire_array(data[8])
+            if house not in ("unknown", "alliance", "horde", "neutral") or type(session) is not int or session <= 0:
+                raise ValueError("invalid auction book scope")
+            market_house = cast(AuctionMarketHouse, house)
+            auction_session = session
         observed_at = int(server_ts)
         tiers: tuple[PriceTier, ...] = ()
         listings: tuple[ItemListing, ...] = ()
@@ -432,9 +448,9 @@ class BookDepth:
             raise ValueError(f"unknown auction book kind {kind!r}")
         if kind == 0:
             tiers = tuple(PriceTier.from_wire(row) for row in raw_rows)
-            if details is not None:
+            if details:
                 levels = tuple(CommodityLevel.from_wire(row) for row in details)
-        elif details is None:
+        elif not details:
             listings = tuple(ItemListing.from_wire(row) for row in raw_rows)
         else:
             listings = tuple(
@@ -452,6 +468,8 @@ class BookDepth:
             listings=listings,
             seq=seq,
             levels=levels,
+            market_house=market_house,
+            auction_session=auction_session,
         )
 
 

@@ -9,6 +9,7 @@ Job.__index = Job
 
 local MAX_QUEUE_PACKETS = 64
 local MAX_BUFFERED_BATCHES = 256
+local lastAuctionSession = 0
 local EVENTS = {
     "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED",
     "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED", "AUCTION_HOUSE_THROTTLED_SYSTEM_READY",
@@ -35,6 +36,14 @@ end
 
 function Read:Lifecycle(kind, reason)
     self.app:Emit("ah.lifecycle", { kind = kind, reason = reason, server_ts = GetServerTime() })
+end
+
+function Read:OpenAuction()
+    lastAuctionSession = math.max(lastAuctionSession + 1, math.floor(GetTime() * 1000))
+    self.open = true
+    self.auctionSession = lastAuctionSession
+    self.marketHouse = NS.Market.Detect()
+    self.commodityBestAsks = {}
 end
 
 function Job:Active()
@@ -252,14 +261,14 @@ end
 
 function Read:OnEvent(event, ...)
     if event == "AUCTION_HOUSE_SHOW" then
-        self.open = true
-        self.marketHouse = NS.Market.Detect()
+        self:OpenAuction()
         self.owned = self:OwnedCount()
         self.throttled = NS.Operations:Throttled()
-        self.scheduler:Resume()
+        self.scheduler:AuctionOpened()
         self:Lifecycle("opened")
     elseif event == "AUCTION_HOUSE_CLOSED" then
         self.open, self.owned, self.throttled = false, 0, false
+        self.auctionSession = 0
         self.marketHouse = "unknown"
         self.commodityBestAsks = {}
         self.scheduler:Pause("ah_closed")
@@ -287,6 +296,9 @@ function Read:OnEvent(event, ...)
                 job:Fail("BUSY:auction_request_dropped")
             end
         end
+    elseif self.scheduler:InFlight() then
+        -- Retire a matching result even if the auction house is still closed.
+        self.scheduler:Event(event, ...)
     end
 end
 
@@ -313,14 +325,16 @@ end
 function Read.Mount(app)
     local read = setmetatable({
         app = app,
-        open = AuctionHouseFrame and AuctionHouseFrame:IsShown() or false,
+        open = false,
+        auctionSession = 0,
+        marketHouse = "unknown",
         statusAt = 0,
         notices = {},
         nativeNotices = {},
         commodityBestAsks = {},
     }, Read)
     Read.active = read
-    read.marketHouse = read.open and NS.Market.Detect() or "unknown"
+    if AuctionHouseFrame and AuctionHouseFrame:IsShown() then read:OpenAuction() end
     read.owned = read:OwnedCount()
     read.throttled = read.open and NS.Operations:Throttled()
     local function registerNotice(format, topic, kind, notification)
@@ -345,8 +359,8 @@ function Read.Mount(app)
             + (watching and 8 or 0) + (paused and 16 or 0)
             + (C_AuctionHouse and C_AuctionHouse.ReplicateItems and cooldown == 0 and 32 or 0)
         local phase, processed, total = NS.Replicate.Progress(read.dump)
-        return { flags, read.owned, cooldown, cycle, cursor, round, busyOp, phase, processed, total,
-            NS.Market.Encode(read.marketHouse) }
+        return { flags, read.owned, cooldown, cycle, cursor, round, busyOp, phase or 0, processed or 0, total or 0,
+            NS.Market.Encode(read.marketHouse), read.auctionSession }
     end)
     app:HandleQuery("operations.status", function() return NS.Operations:Status() end)
 
@@ -362,6 +376,7 @@ function Read.Mount(app)
         frame:SetScript("OnEvent", nil)
         frame:SetScript("OnUpdate", nil)
         read.open = false
+        read.auctionSession = 0
         if read.job then read.job:Fail("UNREADABLE:capability_stopped") end
         if read.dump then read.dump:Fail("UNREADABLE:capability_stopped") end
         read.scheduler:Cleanup()

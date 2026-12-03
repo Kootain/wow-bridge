@@ -35,4 +35,7 @@ pub struct AuctionStatusState {
     /// Older add-ons omit this field, while a current add-on can explicitly report unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub market_house: Option<AuctionMarketHouse>,
+    /// Active auction house session, or zero when a session-aware add-on has no active session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auction_session: Option<u64>,
 }

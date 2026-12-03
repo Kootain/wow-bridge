@@ -165,6 +165,9 @@ end
 
 do
     assert(states.status()[11] == 2)  -- Mounted while the Horde auction house was open.
+    local mounted = states.status()
+    assert(mounted[12] > 0)
+    for index = 1, 12 do assert(mounted[index] ~= nil, "auction FAST state must encode as a dense array") end
     faction = "Alliance"
     for _, area in ipairs({ "Booty Bay", "藏宝海湾", "Gadgetzan", "加基森", "Everlook", "永望镇" }) do
         subzone = area
@@ -175,7 +178,7 @@ do
     event("AUCTION_HOUSE_SHOW")
     assert(states.status()[11] == 1)
     event("AUCTION_HOUSE_CLOSED")
-    assert(states.status()[11] == 0)
+    assert(states.status()[11] == 0 and states.status()[12] == 0)
 
     faction = "Neutral"
     event("AUCTION_HOUSE_SHOW")
@@ -244,7 +247,8 @@ assert(not preparedPrice.final, "a price event before starting the quote must no
 step(0.1)
 assert(quoteStarts == 0 and searchCount == 1)
 event("COMMODITY_SEARCH_RESULTS_UPDATED", 12)
-assert(#pushed == 1 and #pushed[1] == 7 and pushed[1][1] == 12 and pushed[1][5] == 9)
+assert(#pushed == 1 and #pushed[1] == 9 and pushed[1][1] == 12 and pushed[1][5] == 9)
+assert(#pushed[1][8] == 0 and pushed[1][9][1] == "horde" and pushed[1][9][2] == states.status()[12])
 
 -- Read/watch remain paused for an open quote. Quotes respect both price ceilings.
 assert(not preparedPrice.final and not preparedPrice.error)
@@ -822,7 +826,7 @@ assert(detailWatch.started)
 step()
 event("COMMODITY_SEARCH_RESULTS_UPDATED", 12)
 local book = pushed[#pushed]
-assert(#book == 8 and book[7][1][2] == 8 and book[8][1][5][1] == "SellerA" and book[8][2][3] == 102)
+assert(#book == 9 and book[7][1][2] == 8 and book[8][1][5][1] == "SellerA" and book[8][2][3] == 102)
 assert(NS.Read.active.commodityBestAsks[12] == 5)
 local bookCount = #pushed
 commodityRows[1].timeLeftSeconds = 59
@@ -894,6 +898,67 @@ do
     assert(searchCount == sends + 7)
     event("COMMODITY_SEARCH_RESULTS_UPDATED", 12)
     receipt("watch.stop")
+end
+
+-- The next auction house may watch the same item before an old native reply arrives.
+do
+    receipt("watch.start", { items = {{ item_id = 12 }}, diff_only = true })
+    step()
+    event("COMMODITY_SEARCH_RESULTS_UPDATED", 12)
+    local hordeBook = pushed[#pushed]
+    local hordeSession = states.status()[12]
+    assert(hordeBook[9][1] == "horde" and hordeBook[9][2] == hordeSession)
+
+    step()
+    local framesBefore, sends = #pushed, searchCount
+    event("AUCTION_HOUSE_CLOSED")
+    assert(states.status()[12] == 0 and NS.Operations:HasRead())
+    subzone = "Booty Bay"
+    event("AUCTION_HOUSE_SHOW")
+    local neutralSession = states.status()[12]
+    assert(states.status()[11] == 3 and neutralSession > hordeSession)
+    event("AUCTION_HOUSE_THROTTLED_MESSAGE_RESPONSE_RECEIVED")
+    event("AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED")
+    step(1.1)
+    assert(NS.Operations:HasRead() and searchCount == sends, "unkeyed signals must not let a new watch overtake the old request")
+    event("COMMODITY_SEARCH_RESULTS_UPDATED", 12)
+    assert(#pushed == framesBefore and not NS.Operations:HasRead())
+    assert(NS.Read.active.commodityBestAsks[12] == nil, "old data must not calibrate the new market")
+
+    step()
+    assert(searchCount == sends + 1)
+    event("COMMODITY_SEARCH_RESULTS_UPDATED", 12)
+    local neutralBook = pushed[#pushed]
+    assert(#pushed == framesBefore + 1 and neutralBook[9][1] == "neutral" and neutralBook[9][2] == neutralSession)
+    assert(neutralBook[7][1][1] == hordeBook[7][1][1], "identical prices must publish in a new session")
+
+    step()
+    event("AUCTION_HOUSE_CLOSED")
+    event("COMMODITY_SEARCH_RESULTS_UPDATED", 12)
+    assert(#pushed == framesBefore + 1 and not NS.Operations:HasRead(), "drain the old reply while still closed")
+    event("AUCTION_HOUSE_SHOW")
+    local reopenedSession = states.status()[12]
+    step()
+    event("COMMODITY_SEARCH_RESULTS_UPDATED", 12)
+    assert(#pushed == framesBefore + 2 and pushed[#pushed][9][1] == "neutral")
+    assert(reopenedSession > neutralSession and pushed[#pushed][9][2] == reopenedSession)
+
+    -- If the old reply never arrives, the original deadline lets the new session resume.
+    step()
+    sends = searchCount
+    event("AUCTION_HOUSE_CLOSED")
+    event("AUCTION_HOUSE_SHOW")
+    step(4.4)
+    assert(searchCount == sends)
+    step(0.15)
+    assert(searchCount == sends + 1)
+    event("COMMODITY_SEARCH_RESULTS_UPDATED", 12)
+    assert(#pushed == framesBefore + 3 and pushed[#pushed][9][2] == states.status()[12])
+
+    receipt("watch.stop")
+    event("AUCTION_HOUSE_CLOSED")
+    subzone = "Orgrimmar"
+    event("AUCTION_HOUSE_SHOW")
 end
 
 local key = { itemID = 15, itemLevel = 20, itemSuffix = -2, battlePetSpeciesID = 0 }

@@ -399,6 +399,38 @@ fn auction_market_house_distinguishes_unknown_from_legacy_absence() {
 }
 
 #[test]
+fn auction_session_distinguishes_closed_from_legacy_absence() {
+    let mut state = vec![MpValue::UInt(0); 11];
+    state[0] = MpValue::UInt(1);
+    state[10] = MpValue::UInt(2);
+    let legacy = decode_auction_status(&MpValue::Array(state.clone())).unwrap();
+    assert_eq!(legacy.auction_session, None);
+    assert!(serde_json::to_value(legacy)
+        .unwrap()
+        .get("auction_session")
+        .is_none());
+
+    state.push(MpValue::UInt(41));
+    let opened = decode_auction_status(&MpValue::Array(state.clone())).unwrap();
+    assert_eq!(opened.market_house, Some(AuctionMarketHouse::Horde));
+    assert_eq!(opened.auction_session, Some(41));
+    assert_eq!(serde_json::to_value(opened).unwrap()["auction_session"], 41);
+
+    state[0] = MpValue::UInt(0);
+    let closed = decode_auction_status(&MpValue::Array(state)).unwrap();
+    assert_eq!(closed.auction_session, Some(0));
+
+    let named = MpValue::Map(vec![
+        (MpValue::Str("open".into()), MpValue::Bool(true)),
+        (MpValue::Str("auction_session".into()), MpValue::UInt(42)),
+    ]);
+    assert_eq!(
+        decode_auction_status(&named).unwrap().auction_session,
+        Some(42)
+    );
+}
+
+#[test]
 fn domain_store_ignores_unresolved_ns_and_resets_on_epoch() {
     let mut store = DomainStore::new();
 
