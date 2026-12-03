@@ -51,6 +51,7 @@ class AuctionStatusState:
     dump_total: int = 0
     market_house: AuctionMarketHouse | None = None
     auction_session: int | None = None
+    dump_schedule: dict[str, Any] | None = None
 
     @classmethod
     def from_wire(cls, data: dict[str, Any] | list[Any] | tuple[Any, ...]) -> Self:
@@ -68,6 +69,7 @@ class AuctionStatusState:
         if "auction_session" in data:
             session = data["auction_session"]
             auction_session = session if is_open and type(session) is int and session > 0 else 0
+        dump_schedule = data.get("dump_schedule")
         return cls(
             open=is_open,
             busy=bool(data.get("busy", False)),
@@ -87,6 +89,7 @@ class AuctionStatusState:
             dump_total=int(data.get("dump_total", 0)),
             market_house=market_house,
             auction_session=auction_session,
+            dump_schedule=dict(dump_schedule) if isinstance(dump_schedule, dict) else None,
         )
 
 

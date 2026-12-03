@@ -167,7 +167,8 @@ do
     assert(states.status()[11] == 2)  -- Mounted while the Horde auction house was open.
     local mounted = states.status()
     assert(mounted[12] > 0)
-    for index = 1, 12 do assert(mounted[index] ~= nil, "auction FAST state must encode as a dense array") end
+    assert(not mounted[13].enabled and mounted[13].interval_seconds == 930 and mounted[13].revision > 0)
+    for index = 1, 13 do assert(mounted[index] ~= nil, "auction FAST state must encode as a dense array") end
     faction = "Alliance"
     for _, area in ipairs({ "Booty Bay", "藏宝海湾", "Gadgetzan", "加基森", "Everlook", "永望镇" }) do
         subzone = area
@@ -1223,21 +1224,37 @@ do
 
     event("AUCTION_HOUSE_CLOSED")
     assert(not next(NS.Read.active.commodityBestAsks))
+    local initialRevision = states.status()[13].revision
     local enabled = receipt("dump.schedule.start", owner)
     assert(enabled.enabled and enabled.interval_seconds == 930 and not enabled.running)
+    assert(enabled.revision > initialRevision and enabled.revision == states.status()[13].revision)
+    assert(states.status()[13].owner == owner.owner and states.status()[13].enabled)
+    assert(receipt("dump.schedule.start", owner).revision == enabled.revision)
     checkError("dump.schedule.stop", { owner = "other-agent" }, "BUSY", "schedule_owner")
     step(30)
     assert(replicateCalls == 5 and #scheduledFrames == 0)
+
+    -- A reload with the AH closed exposes the restored timer without a Bridge query.
+    local isShown = AuctionHouseFrame.IsShown
+    AuctionHouseFrame.IsShown = function() return false end
+    cleanRead()
+    assert(loadfile(root .. "WowBridgeDomains_Auction/DumpSchedule.lua"))("WowBridgeDomains_Auction", NS)
+    cleanRead = NS.Read.Mount(app)
+    AuctionHouseFrame.IsShown = isShown
+    local restored = states.status()[13]
+    assert(states.status()[12] == 0 and restored.enabled and restored.owner == owner.owner)
+    assert(restored.next_due_at == enabled.next_due_at and restored.revision >= enabled.revision)
+
     event("AUCTION_HOUSE_SHOW")
     step()
     assert(replicateCalls == 5, "the timer must respect the native replication cooldown")
     step(states.status()[3] + 1)
     step()
-    assert(replicateCalls == 6 and queries["dump.schedule.status"]().running)
+    assert(replicateCalls == 6 and states.status()[13].running)
     local firstDispatch = time
     local dueAt = WowDomainsDB.auctionDumpSchedule.next_due_at
     assert(dueAt == GetServerTime() + 930)
-    assert(queries["dump.schedule.status"]().next_due_at == dueAt)
+    assert(states.status()[13].next_due_at == dueAt)
     event("REPLICATE_ITEM_LIST_UPDATE")
     rejectScheduledRows = true
     step()
@@ -1252,7 +1269,7 @@ do
     assert(#scheduledFrames == 3 and scheduledFrames[2].kind == "rows" and scheduledFrames[3].kind == "finish")
     assert(scheduledFrames[1].sequence == 0 and scheduledFrames[2].sequence == 1 and scheduledFrames[3].sequence == 2)
     assert(scheduledFrames[3].summary.raw_count == #data and scheduledFrames[3].summary.item_count == #scheduledFrames[2].rows)
-    assert(queries["dump.schedule.status"]().last_dump_at == scheduledFrames[3].summary.replicated_at)
+    assert(states.status()[13].last_dump_at == scheduledFrames[3].summary.replicated_at)
     checkScheduledAggregate(scheduledFrames[2].rows[1]) -- Default per-unit with no reference price yet.
 
     -- The next run can still discover per-stack buyout once a live unit quote is available.
@@ -1266,6 +1283,8 @@ do
     assert(replicateCalls == 7, "the second snapshot must dispatch without an Agent command")
     local disabled = receipt("dump.schedule.stop", owner)
     assert(not disabled.enabled and disabled.running and disabled.finishing_in_flight)
+    assert(disabled.revision > restored.revision and states.status()[13].revision == disabled.revision)
+    assert(states.status()[13].finishing_in_flight and not states.status()[13].enabled)
     event("REPLICATE_ITEM_LIST_UPDATE")
     step()
     step()
@@ -1274,12 +1293,12 @@ do
         and scheduledFrames[6].run_id ~= scheduledFrames[3].run_id)
     checkScheduledAggregate(scheduledFrames[5].rows[1])
     step(1000)
-    assert(replicateCalls == 7 and not queries["dump.schedule.status"]().running)
+    assert(replicateCalls == 7 and not states.status()[13].running)
 
     -- Stopping before the native request is sent drops the reserved read, with no cooldown or partial stream.
     receipt("dump.schedule.start", owner)
     step()
-    assert(states.status()[8] == 1 and not queries["dump.schedule.status"]().running)
+    assert(states.status()[8] == 1 and not states.status()[13].running)
     receipt("dump.schedule.stop", owner)
     step()
     assert(replicateCalls == 7 and states.status()[3] == 0 and #scheduledFrames == 6)

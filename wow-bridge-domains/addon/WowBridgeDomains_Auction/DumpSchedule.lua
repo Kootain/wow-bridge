@@ -7,6 +7,7 @@ local INTERVAL = 15 * 60 + 30
 local RETRY_DELAY = 5
 local TOPIC = "dump.scheduled"
 local nextAttemptAt, runSequence = 0, 0
+local revision = 0
 
 local function configuration()
     local db = _G.WowDomainsDB
@@ -25,7 +26,7 @@ local function ownerFrom(params)
     end
 end
 
-local function status(read)
+function Schedule.Status(read)
     local config = configuration()
     local running = read.dump and read.dump.scheduled and read.dump.dispatched == true or false
     return {
@@ -35,10 +36,16 @@ local function status(read)
         running = running,
         finishing_in_flight = running and not (config and config.enabled),
         interval_seconds = INTERVAL,
+        revision = revision,
         next_due_at = config and config.enabled and config.next_due_at or nil,
         last_dump_at = config and config.last_dump_at,
         last_error = config and config.last_error,
     }
+end
+
+local function advanceRevision(config)
+    revision = math.max(revision + 1, math.floor(GetTime() * 1000))
+    config.revision = revision
 end
 
 local function source(read)
@@ -117,7 +124,10 @@ function Schedule.Tick(read, now)
 end
 
 function Schedule.Install(read)
-    read.app:HandleQuery("dump.schedule.status", function() return status(read) end)
+    local saved = configuration()
+    local savedRevision = saved and saved.revision
+    revision = math.max(revision, 1, math.floor(GetTime() * 1000), type(savedRevision) == "number" and savedRevision or 0)
+    read.app:HandleQuery("dump.schedule.status", function() return Schedule.Status(read) end)
     read.app:HandleCall("dump.schedule.start", function(params)
         local owner = ownerFrom(params)
         if not owner or (params.mode ~= "aggregate" and params.mode ~= "raw") then
@@ -127,13 +137,15 @@ function Schedule.Install(read)
         if config and config.enabled and config.owner ~= owner then
             return { error = "schedule_owner" }, "BUSY"
         end
+        local changed = not config or config.owner ~= owner or config.enabled ~= true or config.mode ~= params.mode
         if not config or config.owner ~= owner then
             config = { owner = owner, next_due_at = GetServerTime() }
             save(config)
             nextAttemptAt = 0
         end
         config.enabled, config.mode = true, params.mode
-        return status(read)
+        if changed then advanceRevision(config) end
+        return Schedule.Status(read)
     end)
     read.app:HandleCall("dump.schedule.stop", function(params)
         local owner = ownerFrom(params)
@@ -142,11 +154,14 @@ function Schedule.Install(read)
         if config and config.enabled and config.owner ~= owner then
             return { error = "schedule_owner" }, "BUSY"
         end
-        if config and config.owner == owner then config.enabled = false end
+        if config and config.owner == owner and config.enabled then
+            config.enabled = false
+            advanceRevision(config)
+        end
         local job = read.dump
         if job and job.scheduled and job.scheduled.owner == owner and not job.dispatched then
             job:Fail("REJECTED:schedule_stopped")
         end
-        return status(read)
+        return Schedule.Status(read)
     end)
 end

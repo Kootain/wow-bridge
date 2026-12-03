@@ -360,7 +360,7 @@ function Read.Mount(app)
             + (C_AuctionHouse and C_AuctionHouse.ReplicateItems and cooldown == 0 and 32 or 0)
         local phase, processed, total = NS.Replicate.Progress(read.dump)
         return { flags, read.owned, cooldown, cycle, cursor, round, busyOp, phase or 0, processed or 0, total or 0,
-            NS.Market.Encode(read.marketHouse), read.auctionSession }
+            NS.Market.Encode(read.marketHouse), read.auctionSession, NS.DumpSchedule.Status(read) }
     end)
     app:HandleQuery("operations.status", function() return NS.Operations:Status() end)
 

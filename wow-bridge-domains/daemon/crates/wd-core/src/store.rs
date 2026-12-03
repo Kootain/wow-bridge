@@ -614,7 +614,7 @@ impl DomainStore {
         let auction_sec = AuctionStateSection {
             status: include
                 .contains(CapMask::AUCTION_STATUS)
-                .then_some(self.auction_status)
+                .then(|| self.auction_status.clone())
                 .flatten(),
         };
 

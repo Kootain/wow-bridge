@@ -71,7 +71,7 @@ sdk/python/src/wow_domains/auction/
 | **`HandleQuery`** | `DATA` | `operations.status` | `read` | 本地调度器版本、限流和请求槽状态 |
 | **`HandleCall`** | `DATA` | `watch.start` / `watch.stop` | `read` | 1 次上行下发/更新加权盯盘清单或停止盯盘 |
 | **`HandleStreamCall`** | `DATA` | `dump.market` | `read` | 15 分钟 1 次全服 `ReplicateItems` + 分帧聚合流式回传 |
-| **`HandleCall` / `HandleQuery`** | `DATA` | `dump.schedule.start` / `dump.schedule.stop` / `dump.schedule.status` | `read` | 设置和查询游戏内定时器 |
+| **`HandleCall` / `HandleQuery`** | `DATA` | `dump.schedule.start` / `dump.schedule.stop` / `dump.schedule.status` | `read` | 设置游戏内定时器，兼容手动查询 |
 | **`Stream`** | `DATA` | `dump.scheduled` | `read` | 定时快照顺序下推，按运行 ID、批次序号和总行数校验 |
 | **`HandleStreamCall`** | `DATA` | `scan.commodity` / `scan.item` / `scan.browse` | `read` | 异步单次点查 / 分类浏览（`Yield` 分批 + `Finish`） |
 | **`HandleStreamCall`** | `DATA` | `owned.list` / `bids.list` | `read` | 异步刷新并分批回传自有挂单与竞价（对账核心） |
@@ -125,6 +125,8 @@ sdk/python/src/wow_domains/auction/
 第 11 个槽位携带当前拍卖行种类，`0` 表示未知，`1` 表示联盟，`2` 表示部落，`3` 表示中立。Lua 在拍卖行打开时先匹配旧插件的中立子区域，再判断角色阵营。拍卖行关闭或信息无法读取时返回未知。Bridge 解码保持兼容，旧数组缺少该槽位时由 SDK 返回 `None`。
 
 第 12 个槽位为 `auction_session`。同一游戏运行期内，每次打开拍卖行都会生成更大的会话值，关闭时返回 `0`。旧 Bridge 状态缺少该槽位时，SDK 返回 `None`。
+
+第 13 个槽位为 `dump_schedule`，包含定时开关、所有者、执行状态、预计到期时间和配置版本。它随 FAST 状态被动上报，重载后即使拍卖行关闭也可读取。配置版本和开启、关闭回执一致，Agent 可识别早于回执的状态。
 
 ---
 
@@ -182,6 +184,8 @@ sdk/python/src/wow_domains/auction/
 #### 游戏内定时快照
 
 Agent 调用 `dump.schedule.start` 时提交 `owner` 和 `mode`。同一所有者重复开启会保留原定时进度。Lua 将开关与下次到期时间保存在 `WowDomainsDB`，每次从原生复制实际发起开始计 930 秒。到期后等待拍卖行打开、市场可识别、原生冷却结束，并通过统一调度进入复制。后续轮次直接由 Lua 触发，游戏保持拍卖行打开时可以在后台执行。
+
+Agent 从 FAST 同步定时器状态。重连和开关回执丢失都由后续 FAST 状态恢复。网页点击开始或停止时，Agent 才发送对应的游戏命令。
 
 快照通过 `dump.scheduled` 依次发送起始帧、数据批次和汇总帧。起始帧包含运行 ID、所有者、复制发起时的服、角色和拍卖行。SDK 校验相邻批次序号及汇总行数，Agent 接收完整快照后持久化上报。关闭定时器时，等待发送的请求被撤回，已经发起复制的一轮继续运行。
 

@@ -1,7 +1,7 @@
 use wb_proto::minipack::MpValue;
-use wd_types::{AuctionMarketHouse, AuctionStatusState};
+use wd_types::{AuctionDumpScheduleState, AuctionMarketHouse, AuctionStatusState};
 
-use super::{mp_to_bool, mp_to_i64};
+use super::{mp_to_bool, mp_to_i64, mp_to_json};
 
 /// Decode `State("domain.auction", "status")` supporting Phase 1 2-element array,
 /// the extended status array, and the legacy map format.
@@ -46,6 +46,7 @@ pub fn decode_auction_status(v: &MpValue) -> Option<AuctionStatusState> {
                 auction_session: arr
                     .get(11)
                     .map(|session| decode_auction_session(session, open)),
+                dump_schedule: arr.get(12).and_then(decode_dump_schedule),
             })
         }
         MpValue::Map(_) => Some(AuctionStatusState {
@@ -89,9 +90,17 @@ pub fn decode_auction_status(v: &MpValue) -> Option<AuctionStatusState> {
                     v.map_get("open").and_then(mp_to_bool) == Some(true),
                 )
             }),
+            dump_schedule: v.map_get("dump_schedule").and_then(decode_dump_schedule),
         }),
         _ => None,
     }
+}
+
+fn decode_dump_schedule(value: &MpValue) -> Option<AuctionDumpScheduleState> {
+    if !matches!(value, MpValue::Map(_)) {
+        return None;
+    }
+    serde_json::from_value(mp_to_json(value)).ok()
 }
 
 fn decode_auction_session(value: &MpValue, open: bool) -> u64 {

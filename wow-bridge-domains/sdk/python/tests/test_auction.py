@@ -112,6 +112,23 @@ def test_status_session_distinguishes_legacy_state_from_closure(auction):
     assert read.status.auction_session == 42
 
 
+def test_dump_schedule_uses_passive_auction_status(auction):
+    client, _, read = auction
+    client.set_state(NS, "status", {"open": False, "implemented": True})
+    assert read.status.dump_schedule is None
+
+    disabled = {"enabled": False, "mode": "aggregate", "running": False,
+                "finishing_in_flight": False, "interval_seconds": 930, "revision": 10}
+    client.set_state(NS, "status", {"open": False, "implemented": True, "dump_schedule": disabled})
+    assert read.status.dump_schedule == disabled
+
+    enabled = {**disabled, "enabled": True, "owner": "collector-1", "revision": 11, "next_due_at": 1800000000}
+    client.set_state(NS, "status", {"open": True, "implemented": True, "dump_schedule": enabled})
+    assert read.status.dump_schedule == enabled
+    assert not client.recorded_queries
+    assert not client.session_ops
+
+
 def test_one_shot_queries_decode_final_and_paged_rows(auction):
     _, app, read = auction
     app.responses["scan.commodity"] = [batch(0, [21, 500, 5, [[300, 5]]], final=True)]

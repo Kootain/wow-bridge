@@ -431,6 +431,42 @@ fn auction_session_distinguishes_closed_from_legacy_absence() {
 }
 
 #[test]
+fn auction_timer_is_published_by_the_passive_state_store() {
+    let mut state = vec![MpValue::UInt(0); 12];
+    let legacy = decode_auction_status(&MpValue::Array(state.clone())).unwrap();
+    assert!(serde_json::to_value(legacy)
+        .unwrap()
+        .get("dump_schedule")
+        .is_none());
+
+    // The saved timer is available with the auction house closed as well.
+    let saved_schedule = serde_json::json!({
+        "owner": "collector-1",
+        "enabled": true,
+        "mode": "raw",
+        "running": false,
+        "finishing_in_flight": false,
+        "interval_seconds": 930,
+        "revision": 84020,
+        "next_due_at": 1800000000,
+        "last_dump_at": 1799999070,
+        "last_error": "AH closed",
+    });
+    state.push(json_to_mp(&saved_schedule));
+    let mut store = DomainStore::new();
+    let delta =
+        store.apply_state_slots(&[mp_slot("domain.auction", "status", &MpValue::Array(state))]);
+    assert!(delta.changed.contains(CapMask::AUCTION_STATUS));
+    let snapshot = store.build_snapshot(CapMask::AUCTION_STATUS);
+    let status = snapshot.auction.unwrap().status.unwrap();
+    assert!(!status.open);
+    assert_eq!(
+        serde_json::to_value(status).unwrap()["dump_schedule"],
+        saved_schedule
+    );
+}
+
+#[test]
 fn domain_store_ignores_unresolved_ns_and_resets_on_epoch() {
     let mut store = DomainStore::new();
 

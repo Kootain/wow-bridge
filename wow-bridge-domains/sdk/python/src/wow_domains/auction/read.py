@@ -64,7 +64,7 @@ class AuctionRead(CapabilityBase):
         return self._read_call("dump.schedule.stop", {"owner": owner}, idle_timeout)
 
     def dump_schedule_status(self, owner: str | None = None, *, idle_timeout: float = 3.0) -> dict[str, Any]:
-        """Read the current state of the in-game replica timer."""
+        """Explicitly query the timer. ``status.dump_schedule`` reads the passive state."""
         params = {} if owner is None else {"owner": owner}
         return self._query("dump.schedule.status", params, idle_timeout=idle_timeout, auto_interactive=True,
                            cache_policy="refresh")
