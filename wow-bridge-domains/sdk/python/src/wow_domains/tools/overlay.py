@@ -327,6 +327,8 @@ class DomainOverlayWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setWindowFlags(flags)
+        if sys.platform == "darwin":
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setWindowOpacity(self._opacity)

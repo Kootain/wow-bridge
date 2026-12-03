@@ -14,6 +14,7 @@ dependencies = [
 [project.optional-dependencies]
 overlay = [
     "PySide6>=6.6",
+    "pyobjc-framework-Cocoa>=10; sys_platform == 'darwin'",
 ]
 dev = [
     "pytest>=8.0",

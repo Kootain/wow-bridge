@@ -491,9 +491,13 @@ fn live_os_foreground_matches(expected_title: &str) -> bool {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn live_os_foreground_matches(_expected_title: &str) -> bool {
-    // On macOS, foreground_ok is updated live from CoreGraphics / ScreenCaptureKit telemetry.
+    wb_capture::macos::wow_is_frontmost()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn live_os_foreground_matches(_expected_title: &str) -> bool {
     true
 }
 

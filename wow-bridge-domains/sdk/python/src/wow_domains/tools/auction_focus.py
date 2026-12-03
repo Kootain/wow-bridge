@@ -9,8 +9,13 @@ import sys
 from ctypes import wintypes
 
 _IS_WIN = sys.platform == "win32"
+_IS_MAC = sys.platform == "darwin"
+_WOW_BUNDLE_ID = "com.blizzard.worldofwarcraft"
 _WOW_EXECUTABLES = {"wow.exe", "wowclassic.exe", "wowt.exe", "wowclassict.exe", "wow-64.exe"}
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+if _IS_MAC:
+    from AppKit import NSRunningApplication, NSWorkspace
 
 if _IS_WIN:
     _user32 = ctypes.WinDLL("user32")
@@ -84,7 +89,10 @@ class WowForeground:
             self._target = (hwnd, pid)
 
     def is_foreground(self) -> bool:
-        """Check the remembered window. Other platforms rely on daemon telemetry."""
+        """Check which application will receive keyboard input."""
+        if _IS_MAC:
+            front = NSWorkspace.sharedWorkspace().frontmostApplication()
+            return front is not None and front.bundleIdentifier() == _WOW_BUNDLE_ID
         if not _IS_WIN:
             return True
         if self._target is None:
@@ -93,7 +101,14 @@ class WowForeground:
         return _get_foreground() == hwnd and _window_pid(hwnd) == pid
 
     def restore(self, overlay_hwnd: int) -> bool:
-        """Ask Windows to foreground the remembered game from this overlay."""
+        """Return focus to WoW only while this overlay owns the foreground."""
+        if _IS_MAC:
+            workspace = NSWorkspace.sharedWorkspace()
+            games = NSRunningApplication.runningApplicationsWithBundleIdentifier_(_WOW_BUNDLE_ID)
+            front = workspace.frontmostApplication()
+            if len(games) != 1 or front is None or front.processIdentifier() != os.getpid():
+                return False
+            return bool(games[0].activateWithOptions_(0))
         if not _IS_WIN or self._target is None or not overlay_hwnd:
             return False
         if _get_foreground() != overlay_hwnd or _window_pid(overlay_hwnd) != os.getpid():

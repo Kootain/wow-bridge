@@ -7,6 +7,8 @@
 #![cfg(target_os = "macos")]
 
 use core::ffi::c_void;
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::NSWorkspace;
 use wb_types::capture::{CaptureBackend, CaptureConfig, Region, RgbImage, WindowInfo};
 use wb_types::{WbError, WbResult};
 
@@ -57,6 +59,16 @@ pub struct MacOsCapture {
     window_title: String,
     display_id: u32,
     backing_scale: f64,
+}
+
+/// A visible game window can still be behind a panel that owns keyboard focus.
+pub fn wow_is_frontmost() -> bool {
+    autoreleasepool(|_| {
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .and_then(|app| app.bundleIdentifier())
+            .is_some_and(|id| id.to_string() == "com.blizzard.worldofwarcraft")
+    })
 }
 
 impl MacOsCapture {
@@ -187,7 +199,7 @@ impl CaptureBackend for MacOsCapture {
                 width: w,
                 height: h,
             },
-            is_foreground: true,
+            is_foreground: wow_is_frontmost(),
         }))
     }
 
