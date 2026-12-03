@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, cast
 
 from wow_domains.base import ActionResult
 
 
 AuctionKind = Literal["commodity", "item"]
+AuctionMarketHouse = Literal["unknown", "alliance", "horde", "neutral"]
 MarketDumpMode = Literal["aggregate", "raw"]
 
 
@@ -48,14 +49,22 @@ class AuctionStatusState:
     dump_phase: int = 0
     dump_processed: int = 0
     dump_total: int = 0
+    market_house: AuctionMarketHouse | None = None
 
     @classmethod
     def from_wire(cls, data: dict[str, Any] | list[Any] | tuple[Any, ...]) -> Self:
         """Construct auction status from the daemon's named state map."""
         if not isinstance(data, dict):
             raise TypeError("expected a named domain state map")
+        is_open = bool(data.get("open", False))
+        market_house: AuctionMarketHouse | None = None
+        if "market_house" in data:
+            value = data["market_house"]
+            market_house = "unknown"
+            if is_open and value in ("alliance", "horde", "neutral"):
+                market_house = cast(AuctionMarketHouse, value)
         return cls(
-            open=bool(data.get("open", False)),
+            open=is_open,
             busy=bool(data.get("busy", False)),
             throttled=bool(data.get("throttled", False)),
             owned_count=int(data.get("owned_count", 0)),
@@ -71,6 +80,7 @@ class AuctionStatusState:
             dump_phase=int(data.get("dump_phase", 0)),
             dump_processed=int(data.get("dump_processed", 0)),
             dump_total=int(data.get("dump_total", 0)),
+            market_house=market_house,
         )
 
 
@@ -259,18 +269,33 @@ class BidAuction(OwnedAuction):
 
 @dataclass(frozen=True, slots=True)
 class MarketDumpItem:
+    """Aggregate copper prices and quantities for one item in a full snapshot."""
+
     item_id: int
     min_unit_price: int
     total_qty: int
     auction_count: int
     tiers: tuple[PriceTier, ...] = ()
+    p25_price: int | None = None
+    median_price: int | None = None
+    l1_qty: int | None = None
+    depth_q25: tuple[PriceTier, ...] | None = None
 
     @classmethod
     def from_wire(cls, data: list[Any] | tuple[Any, ...]) -> Self:
-        item_id, min_unit_price, total_qty, auction_count, tiers = data
+        if len(data) not in (5, 9):
+            raise ValueError("expected 5 or 9 fields in an aggregate market row")
+        item_id, min_unit_price, total_qty, auction_count, tiers = data[:5]
+        identifiers_and_totals = int(item_id), int(min_unit_price), int(total_qty), int(auction_count)
+        exact_tiers = tuple(PriceTier.from_wire(row) for row in wire_array(tiers))
+        if len(data) == 5:
+            return cls(*identifiers_and_totals, exact_tiers)
+
+        p25_price, median_price, l1_qty, depth_q25 = data[5:]
         return cls(
-            int(item_id), int(min_unit_price), int(total_qty), int(auction_count),
-            tuple(PriceTier.from_wire(row) for row in wire_array(tiers)),
+            *identifiers_and_totals, exact_tiers,
+            p25_price=int(p25_price), median_price=int(median_price), l1_qty=int(l1_qty),
+            depth_q25=tuple(PriceTier.from_wire(row) for row in wire_array(depth_q25)),
         )
 
 

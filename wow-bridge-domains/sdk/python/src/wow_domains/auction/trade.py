@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from queue import Empty, Full, Queue
 from threading import Lock
 from typing import Any, Literal
 from uuid import uuid4
 
-from wow_bridge.types import CallError, EventMessage, ResponseStatus
+from wow_bridge.types import CallError, ConnectionClosedError, EventMessage, ResponseStatus
 
 from wow_domains.auction.types import TradeReceipt, TradeSettledEvent, optional_int
 from wow_domains.base import ActionResult, CapabilityBase, ChannelDisabledError, DomainCallError, interactive_session
@@ -211,15 +211,14 @@ class AuctionTrade(CapabilityBase):
             raise ValueError("auction trade timeouts must be positive")
 
         is_quote = op == "buy.commodity"
-        quote_lease = interactive_session(self._client) if is_quote else nullcontext()
         with self._settlement_waiter(order_id, op, wait_settled) as waiter:
-            with quote_lease:
+            with interactive_session(self._client):
                 method = "buy.commodity.quote" if is_quote else op
                 if is_quote:
-                    result = self._commodity_quote(params, idle_timeout)
+                    result = self._commodity_quote(params, idle_timeout, allow_hardware_click=allow_hardware_click)
                 else:
-                    result = self._action(
-                        method, params, idle_timeout=idle_timeout, allow_hardware_click=allow_hardware_click,
+                    result = self._prepared_write(
+                        method, params, idle_timeout, allow_hardware_click=allow_hardware_click,
                     )
 
                 data = result.data
@@ -236,15 +235,87 @@ class AuctionTrade(CapabilityBase):
                         )
             return self._receipt(method, op, order_id, result, waiter, settle_timeout)
 
-    def _commodity_quote(self, params: dict[str, Any], idle_timeout: float) -> ActionResult:
+    def _prepared_write(
+        self, method: str, params: dict[str, Any], idle_timeout: float, *, allow_hardware_click: bool,
+    ) -> ActionResult:
+        prepared = self._trade_stream("trade.prepare", {**params, "op": method}, idle_timeout)
+        if prepared.status is ResponseStatus.NO_HANDLER:
+            # Old add-ons still support the original same-command write.
+            return self._action(method, params, idle_timeout=idle_timeout, allow_hardware_click=allow_hardware_click)
+        if prepared.is_timeout_uncertain or prepared.status is ResponseStatus.EXPIRED:
+            return replace(prepared, ok=False, status=ResponseStatus.FAILED, error="TIMEOUT:trade_prepare")
+        if not prepared.ok:
+            return prepared
+
+        data = prepared.data
+        if data.get("order_id") != params["order_id"]:
+            return ActionResult(False, ResponseStatus.FAILED, error="invalid trade reservation response")
+        if data.get("submitted") is True:
+            if data.get("op") != method:
+                return ActionResult(False, ResponseStatus.FAILED, error="invalid trade reservation response")
+            return prepared
+        if data.get("submitted") is False and data.get("needs_confirm") is True and method.startswith("post."):
+            return prepared
+        token = data.get("write_token")
+        if not isinstance(token, str) or not token:
+            return ActionResult(False, ResponseStatus.FAILED, error="invalid trade reservation response")
+        return self._action(
+            method, {**params, "write_token": token},
+            idle_timeout=idle_timeout, allow_hardware_click=allow_hardware_click,
+        )
+
+    def _commodity_quote(
+        self, params: dict[str, Any], idle_timeout: float, *, allow_hardware_click: bool = False,
+    ) -> ActionResult:
+        """Acquire a capped quote under the caller's interactive lease without confirming it."""
+        request = {**params, "prepare_hardware": True}
+        quote = self._trade_stream("buy.commodity.quote", request, idle_timeout)
+        if quote.ok and quote.data.get("ready_for_click") is True:
+            try:
+                started = self._action(
+                    "buy.commodity.start", {"order_id": params["order_id"]},
+                    idle_timeout=idle_timeout, allow_hardware_click=allow_hardware_click,
+                )
+            except (ConnectionClosedError, OSError):
+                return ActionResult(False, ResponseStatus.FAILED, error="TIMEOUT:commodity_quote_start")
+            except DomainCallError as exc:
+                started = ActionResult(False, exc.status, exc.data, exc.error or str(exc))
+            if started.is_timeout_uncertain or started.status is ResponseStatus.EXPIRED:
+                return replace(started, ok=False, status=ResponseStatus.FAILED, error="TIMEOUT:commodity_quote_start")
+            if not started.ok:
+                return started
+            if not isinstance(started.data, dict) or started.data.get("started") is not True:
+                return ActionResult(False, ResponseStatus.FAILED, error="invalid quote start response")
+            quote = self._trade_stream("buy.commodity.quote", params, idle_timeout)
+
+        if quote.is_timeout_uncertain:
+            return replace(quote, ok=False, status=ResponseStatus.FAILED, error="TIMEOUT:commodity_quote")
+        if not quote.ok or quote.data.get("submitted") is True:
+            return quote
+
+        data = quote.data
+        token = data.get("quote_token")
+        unit, total = data.get("unit_price"), data.get("total_price")
+        if (data.get("order_id", params["order_id"]) != params["order_id"] or not isinstance(token, str) or not token
+                or type(unit) is not int or unit <= 0 or type(total) is not int or total <= 0):
+            return ActionResult(False, ResponseStatus.FAILED, error="invalid quote response")
+        ceiling = params.get("max_total_price", params["max_unit_price"] * params["qty"])
+        if unit > params["max_unit_price"] or total > ceiling:
+            return ActionResult(False, ResponseStatus.REJECTED, error="REJECTED:price_slippage")
+        return replace(quote, data={**data, "submitted": False})
+
+    def _trade_stream(self, method: str, params: dict[str, Any], idle_timeout: float) -> ActionResult:
         try:
-            for batch in self._app.call_stream("buy.commodity.quote", params, idle_timeout=idle_timeout):
-                if batch.is_final and batch.batch_seq == 0 and isinstance(batch.data, dict):
-                    data = batch.data
-                    if "quote_token" in data and "submitted" not in data:
-                        data = {**data, "submitted": False}
-                    return ActionResult(True, ResponseStatus.OK, data)
-                break
+            with closing(self._app.call_stream(method, params, idle_timeout=idle_timeout)) as batches:
+                for index, batch in enumerate(batches):
+                    if index > 16 or batch.batch_seq != index or not isinstance(batch.data, dict):
+                        break
+                    if batch.is_final:
+                        return ActionResult(True, ResponseStatus.OK, batch.data)
+                    if batch.data.get("phase") != "waiting_for_auction_slot":
+                        break
+        except (ConnectionClosedError, OSError) as exc:
+            return ActionResult(False, ResponseStatus.TIMEOUT_UNCERTAIN, error=str(exc))
         except CallError as exc:
             data = exc.data
             error = data.get("error") if isinstance(data, dict) else None
@@ -255,7 +326,7 @@ class AuctionTrade(CapabilityBase):
                 if code in ("bad_params", "busy", "unreadable", "rejected", "timeout_uncertain"):
                     status = ResponseStatus(code)
             return ActionResult(False, status, data, error)
-        return ActionResult(False, ResponseStatus.FAILED, error="invalid quote response")
+        return ActionResult(False, ResponseStatus.FAILED, error="invalid trade stream response")
 
     def _receipt(
         self,

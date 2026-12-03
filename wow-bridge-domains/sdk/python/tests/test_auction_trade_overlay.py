@@ -11,7 +11,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from helpers import FakeExtBridgeClient
-from wow_bridge.types import CallResponse, CodecKind, DaemonStatus, ResponseStatus, StreamBatch
+from wow_bridge.types import CallError, CallResponse, CodecKind, DaemonStatus, ResponseStatus, StreamBatch
 
 from wow_domains.client import WowDomainsClient
 from wow_domains.tools import overlay
@@ -128,12 +128,13 @@ def test_trade_dispatch_waits_for_matching_settlement(trade_overlay, operation, 
         submitted.set()
         return _response({"submitted": True, "order_id": order_id, "op": rpc})
 
-    def quote(method, rpc_params, **_kwargs):
+    def prepare(method, rpc_params, **_kwargs):
         assert "acquire_interactive" in client.session_ops
         requests.append((method, dict(rpc_params)))
-        yield StreamBatch(0, True, CodecKind.MINIPACK, b"", {
+        data = {
             "quote_token": token, "order_id": rpc_params["order_id"], "unit_price": 300, "total_price": 600,
-        })
+        } if rpc == "buy.commodity" else {"order_id": rpc_params["order_id"], "write_token": "write-permit"}
+        yield StreamBatch(0, True, CodecKind.MINIPACK, b"", data)
 
     def post(rpc_params, _kwargs):
         channel, payload = client.recorded_ext_requests[-1]
@@ -143,9 +144,8 @@ def test_trade_dispatch_waits_for_matching_settlement(trade_overlay, operation, 
             "needs_confirm": True, "confirm_token": token, "submitted": False, "order_id": rpc_params["order_id"],
         })
 
-    if rpc == "buy.commodity":
-        client.app(NS).call_stream = quote
-    elif token_field:
+    client.app(NS).call_stream = prepare
+    if rpc != "buy.commodity" and token_field:
         client._call_handlers[(NS, rpc)] = post
     final_method = f"{rpc}.confirm" if token_field else rpc
     client._call_handlers[(NS, final_method)] = lambda rpc_params, _kwargs: finish_request(final_method, rpc_params)
@@ -176,7 +176,15 @@ def test_trade_dispatch_waits_for_matching_settlement(trade_overlay, operation, 
     assert isinstance(order_id, str) and order_id
     try:
         initial_method = "buy.commodity.quote" if rpc == "buy.commodity" else rpc
-        expected = [(initial_method, {**{k: v for k, v in params.items() if v is not None}, "order_id": order_id})]
+        initial_params = {**{k: v for k, v in params.items() if v is not None}, "order_id": order_id}
+        if rpc == "buy.commodity":
+            initial_params["prepare_hardware"] = True
+            expected = [(initial_method, initial_params)]
+        else:
+            expected = [
+                ("trade.prepare", {**initial_params, "op": rpc}),
+                (initial_method, {**initial_params, "write_token": "write-permit"}),
+            ]
         if token_field:
             expected.append((final_method, {token_field: token, "order_id": order_id}))
         assert requests == expected
@@ -240,6 +248,10 @@ def test_uncertain_settlement_shows_order_without_retry(trade_overlay):
         return _response({"submitted": True, "order_id": order_id, "op": "cancel"})
 
     client._call_handlers[(NS, "cancel")] = cancel
+    def legacy_prepare(*_args, **_kwargs):
+        raise CallError(ResponseStatus.NO_HANDLER, "unknown stream call")
+
+    client.app(NS).call_stream = legacy_prepare
     window._auction_trade_form.submitted.emit("cancel", {"auction_id": 42})
     _finish(window)
 

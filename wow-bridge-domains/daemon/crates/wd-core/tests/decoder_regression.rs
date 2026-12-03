@@ -18,6 +18,7 @@ use wd_core::decoder::{
     parse_int_or_none,
 };
 use wd_core::{CapMask, DomainStore};
+use wd_types::AuctionMarketHouse;
 
 fn mp_slot(ns: &str, name: &str, val: &MpValue) -> StateSlotEntry {
     StateSlotEntry {
@@ -346,6 +347,55 @@ fn world_inventory_auction_decoding() {
     assert_eq!(a2.replicate_cd_sec, 900);
     assert_eq!(a2.dump_processed, 100);
     assert_eq!(a2.dump_total, 500);
+    assert_eq!(a2.market_house, None);
+}
+
+#[test]
+fn auction_market_house_distinguishes_unknown_from_legacy_absence() {
+    use AuctionMarketHouse::{Alliance, Horde, Neutral, Unknown};
+
+    let mut state = vec![MpValue::UInt(0); 11];
+    state[0] = MpValue::UInt(1);
+    for (code, expected, serialized) in [
+        (0, Unknown, "unknown"),
+        (1, Alliance, "alliance"),
+        (2, Horde, "horde"),
+        (3, Neutral, "neutral"),
+        (123, Unknown, "unknown"),
+    ] {
+        state[10] = MpValue::UInt(code);
+        let decoded = decode_auction_status(&MpValue::Array(state.clone())).unwrap();
+        assert_eq!(decoded.market_house, Some(expected));
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap()["market_house"],
+            serialized
+        );
+    }
+
+    state[0] = MpValue::UInt(0);
+    state[10] = MpValue::UInt(2);
+    let closed = decode_auction_status(&MpValue::Array(state.clone())).unwrap();
+    assert_eq!(closed.market_house, Some(Unknown));
+
+    state.pop();
+    let legacy = decode_auction_status(&MpValue::Array(state)).unwrap();
+    assert_eq!(legacy.market_house, None);
+    assert!(serde_json::to_value(legacy)
+        .unwrap()
+        .get("market_house")
+        .is_none());
+
+    let named = MpValue::Map(vec![
+        (MpValue::Str("open".into()), MpValue::Bool(true)),
+        (
+            MpValue::Str("market_house".into()),
+            MpValue::Str("neutral".into()),
+        ),
+    ]);
+    assert_eq!(
+        decode_auction_status(&named).unwrap().market_house,
+        Some(Neutral)
+    );
 }
 
 #[test]

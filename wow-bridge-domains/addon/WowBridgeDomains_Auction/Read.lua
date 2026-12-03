@@ -8,6 +8,7 @@ local Job = {}
 Job.__index = Job
 
 local MAX_QUEUE_PACKETS = 64
+local MAX_BUFFERED_BATCHES = 256
 local EVENTS = {
     "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED",
     "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED", "AUCTION_HOUSE_THROTTLED_SYSTEM_READY",
@@ -20,27 +21,16 @@ local EVENTS = {
     "AUCTION_HOUSE_SHOW_FORMATTED_NOTIFICATION", "CHAT_MSG_SYSTEM", "UI_ERROR_MESSAGE",
 }
 
-local function auctionReady()
-    local api = C_AuctionHouse
-    if not api then return false end
-    if not api.IsThrottledMessageSystemReady then return true end
-    return WowDomains.Util.SafeBool(api.IsThrottledMessageSystemReady)
-end
-
 local function outboundBusy()
     return WowBridge:GetStats().queuePackets > MAX_QUEUE_PACKETS
 end
 
-function Read:Ready()
-    return self.open and not NS.Trade.IsBusy() and GetTime() >= self.nextSendAt and auctionReady()
+function Read:CanWatch()
+    return self.open and not self:BlocksWatch() and not outboundBusy() and NS.Operations:CanRead()
 end
 
-function Read:MarkSent(now)
-    self.nextSendAt = now + 1
-end
-
-function Read:Busy()
-    return self.job ~= nil or NS.Trade.IsBusy()
+function Read:BlocksWatch()
+    return self.job ~= nil or (self.dump ~= nil and self.dump.total == nil) or NS.Operations:HasTrade()
 end
 
 function Read:Lifecycle(kind, reason)
@@ -48,11 +38,17 @@ function Read:Lifecycle(kind, reason)
 end
 
 function Job:Active()
-    return self.read.job == self
+    return self.read[self.slot] == self
 end
 
 function Job:Touch()
     self.deadline = GetTime() + (self.timeout or 8)
+end
+
+function Job:ReleaseRequest()
+    if not self.inFlight then return end
+    self.inFlight = nil
+    NS.Operations:ReleaseRead(self)
 end
 
 function Job:Send(fn, ...)
@@ -61,17 +57,20 @@ function Job:Send(fn, ...)
         self:Fail("UNREADABLE:api_unavailable")
         return
     end
+    self:ReleaseRequest()
     self.pending = { fn = fn, args = { ... }, n = select("#", ...) }
     self:Touch()
 end
 
 function Job:Yield(value)
     if not self:Active() then return false end
-    if self.output or outboundBusy() then
+    if self.output or outboundBusy() or self.ctx:Yield(value) == false then
         self.output = self.output or { cursor = 1 }
+        if #self.output >= MAX_BUFFERED_BATCHES then
+            self:Fail("BUSY:transport_queue")
+            return false
+        end
         self.output[#self.output + 1] = value
-    else
-        self.ctx:Yield(value)
     end
     self:Touch()
     return true
@@ -79,18 +78,18 @@ end
 
 function Job:Finish(value)
     if not self:Active() then return end
-    if self.output then
+    self:ReleaseRequest()
+    if self.output or outboundBusy() or self.ctx:Finish(value) == false then
         self.final = { value = value }
         return
     end
-    self.ctx:Finish(value)
     self.read:EndJob(self)
 end
 
 function Job:FlushOutput()
     if outboundBusy() then return end
     local output = self.output
-    self.ctx:Yield(output[output.cursor])
+    if self.ctx:Yield(output[output.cursor]) == false then return end
     output[output.cursor] = false -- Keep the array dense while releasing the sent batch.
     output.cursor = output.cursor + 1
     self:Touch()
@@ -117,30 +116,43 @@ end
 function Read:Start(ctx, op, job)
     if not self.open then return ctx:Fail("UNREADABLE:ah_closed") end
     if not C_AuctionHouse then return ctx:Fail("UNREADABLE:api_unavailable") end
-    if self:Busy() then return ctx:Fail("BUSY") end
+    local slot = op == 1 and "dump" or "job"
+    if self[slot] or NS.Operations:HasTrade() then return ctx:Fail("BUSY") end
 
     setmetatable(job, Job)
-    job.read, job.ctx, job.op = self, ctx, op
-    self.job = job
+    job.read, job.ctx, job.op, job.slot = self, ctx, op, slot
+    self[slot] = job
     job:Touch()
     self.scheduler:Pause(op == 1 and "dump" or "query")
 end
 
 function Read:EndJob(job)
-    self.job = nil
-    if job.boosted then
+    job:ReleaseRequest()
+    self[job.slot] = nil
+    if job.boosted and not (self.job and self.job.boosted) and not (self.dump and self.dump.boosted) then
         self.releaseBoostAt = GetTime() + 10
     end
     if self.open then self.scheduler:Resume() end
 end
 
-function Read:UpdateJob(now)
-    local job = self.job
+function Read:UpdateJob(job, now)
     if not job then return end
+    if not job.inFlight and NS.Operations:HasTrade() then
+        if job.op ~= 1 and job.sent and job.pending then
+            return job:Fail("BUSY:preempted_by_trade")
+        elseif job.op == 1 or job.output or job.final then
+            job.pausedAt = job.pausedAt or now
+            return
+        end
+    end
+    if job.pausedAt then
+        job.deadline = job.deadline + now - job.pausedAt
+        job.pausedAt = nil
+    end
     if now >= job.deadline then
-        if job.sent then self.nextSendAt = math.max(self.nextSendAt, now + 1.05) end
+        if job.inFlight then NS.Operations:Defer(1.05) end
         local reason = job.timeoutReason or "TIMEOUT:auction_response"
-        if job.output or job.waitingForTransport or (job.op == 1 and job.pending and outboundBusy()) then
+        if job.output or job.final or job.waitingForTransport or (job.op == 1 and job.pending and outboundBusy()) then
             reason = "TIMEOUT:transport_queue"
         elseif job.pending then
             reason = "BUSY:throttled"
@@ -149,9 +161,11 @@ function Read:UpdateJob(now)
         return
     end
     if not job.started then
-        if self.scheduler:InFlight() then return end
+        if self.scheduler:InFlight() or NS.Operations:HasTrade() then return end
+        if job.op == 1 and self.job then return end
         if job.boost then
-            job.boosted = self.releaseBoostAt ~= nil or WowDomains.BoostDomainTier("auction", "XL")
+            self.boosted = self.boosted or WowDomains.BoostDomainTier("auction", "XL")
+            job.boosted = self.boosted
             self.releaseBoostAt = nil
         end
         job.started = true
@@ -162,17 +176,26 @@ function Read:UpdateJob(now)
         run(job, job.FlushOutput)
         return
     end
-    if job.pending and self:Ready() and not outboundBusy() then
+    if job.final then
+        run(job, job.Finish, job.final.value)
+        return
+    end
+    if job.pending and not (job.op == 1 and self.job) and not outboundBusy() and NS.Operations:CanRead() then
         local request = job.pending
-        job.pending = nil
-        job.sent = true
-        job:Touch()
-        self:MarkSent(now)
-        run(job, function()
-            if request.fn(unpack(request.args, 1, request.n)) == false then
-                job:Fail("REJECTED:auction_request")
-            end
+        local started, ok, result = NS.Operations:SendRead(job, function()
+            job.pending = nil
+            job.sent, job.inFlight = true, true
+            job:Touch()
+            return request.fn(unpack(request.args, 1, request.n))
         end)
+        if started and job:Active() then
+            if not ok then
+                WowDomains.Util.Print("auction.read: " .. tostring(result))
+                return job:Fail("FAILED:auction_api")
+            elseif WowDomains.Util.SafeVal(result) == false then
+                return job:Fail("REJECTED:auction_request")
+            end
+        end
     end
     if job:Active() and job.update then run(job, job.update) end
 end
@@ -230,14 +253,18 @@ end
 function Read:OnEvent(event, ...)
     if event == "AUCTION_HOUSE_SHOW" then
         self.open = true
+        self.marketHouse = NS.Market.Detect()
         self.owned = self:OwnedCount()
-        self.throttled = not auctionReady()
-        if not NS.Trade.IsBusy() then self.scheduler:Resume() end
+        self.throttled = NS.Operations:Throttled()
+        self.scheduler:Resume()
         self:Lifecycle("opened")
     elseif event == "AUCTION_HOUSE_CLOSED" then
         self.open, self.owned, self.throttled = false, 0, false
+        self.marketHouse = "unknown"
+        self.commodityBestAsks = {}
         self.scheduler:Pause("ah_closed")
         if self.job then self.job:Fail("UNREADABLE:ah_closed") end
+        if self.dump then self.dump:Fail("UNREADABLE:ah_closed") end
         self:Lifecycle("closed")
     elseif event == "CHAT_MSG_SYSTEM" then
         local message = ...
@@ -251,8 +278,8 @@ function Read:OnEvent(event, ...)
     elseif self.open then
         if event == "OWNED_AUCTIONS_UPDATED" then self.owned = self:OwnedCount() end
         self.scheduler:Event(event, ...)
-        local job = self.job
-        if job and job.sent and not job.pending and not job.final then
+        local job = self.job and self.job.inFlight and self.job or self.dump
+        if job and job.inFlight then
             local handler = job.events and job.events[event]
             if handler then
                 run(job, handler, ...)
@@ -267,14 +294,18 @@ function Read:Update()
     local now = GetTime()
     if self.open or self.scheduler:InFlight() then self.scheduler:Update() end
     if self.open then
-        self:UpdateJob(now)
+        self.scheduler:Resume()
+        self:UpdateJob(self.job, now)
+        self:UpdateJob(self.dump, now)
+        NS.DumpSchedule.Tick(self, now)
         if now >= self.statusAt then
-            self.throttled = not auctionReady()
+            self.throttled = NS.Operations:Throttled()
             self.statusAt = now + 0.1
         end
     end
     if self.releaseBoostAt and (now >= self.releaseBoostAt or WowBridge:GetStats().queuePackets == 0) then
         self.releaseBoostAt = nil
+        self.boosted = false
         WowDomains.ReleaseDomainBoost("auction")
     end
 end
@@ -283,14 +314,15 @@ function Read.Mount(app)
     local read = setmetatable({
         app = app,
         open = AuctionHouseFrame and AuctionHouseFrame:IsShown() or false,
-        nextSendAt = 0,
         statusAt = 0,
         notices = {},
         nativeNotices = {},
+        commodityBestAsks = {},
     }, Read)
     Read.active = read
+    read.marketHouse = read.open and NS.Market.Detect() or "unknown"
     read.owned = read:OwnedCount()
-    read.throttled = read.open and not auctionReady()
+    read.throttled = read.open and NS.Operations:Throttled()
     local function registerNotice(format, topic, kind, notification)
         local notice = { pattern = itemNamePattern(format), topic = topic, kind = kind }
         if notice.pattern then read.notices[#read.notices + 1] = notice end
@@ -303,17 +335,20 @@ function Read.Mount(app)
 
     read.scheduler = NS.Scheduler.Install(read)
     NS.Replicate.Install(read)
+    NS.DumpSchedule.Install(read)
     NS.Queries.Install(read)
     app:State("status", function()
         local watching, paused, cycle, cursor, round = read.scheduler:Snapshot()
         local cooldown = NS.Replicate.Cooldown()
-        local busyOp = read.job and read.job.op or (NS.Trade.IsBusy() and 4 or 0)
+        local busyOp = NS.Operations:HasTrade() and 4 or (read.job and read.job.op or (read.dump and 1 or 0))
         local flags = (read.open and 1 or 0) + (busyOp ~= 0 and 2 or 0) + (read.throttled and 4 or 0)
             + (watching and 8 or 0) + (paused and 16 or 0)
             + (C_AuctionHouse and C_AuctionHouse.ReplicateItems and cooldown == 0 and 32 or 0)
-        local phase, processed, total = NS.Replicate.Progress(read.job)
-        return { flags, read.owned, cooldown, cycle, cursor, round, busyOp, phase, processed, total }
+        local phase, processed, total = NS.Replicate.Progress(read.dump)
+        return { flags, read.owned, cooldown, cycle, cursor, round, busyOp, phase, processed, total,
+            NS.Market.Encode(read.marketHouse) }
     end)
+    app:HandleQuery("operations.status", function() return NS.Operations:Status() end)
 
     local frame = CreateFrame("Frame")
     for _, event in ipairs(EVENTS) do
@@ -328,8 +363,9 @@ function Read.Mount(app)
         frame:SetScript("OnUpdate", nil)
         read.open = false
         if read.job then read.job:Fail("UNREADABLE:capability_stopped") end
+        if read.dump then read.dump:Fail("UNREADABLE:capability_stopped") end
         read.scheduler:Cleanup()
-        if read.releaseBoostAt then WowDomains.ReleaseDomainBoost("auction") end
+        if read.boosted then WowDomains.ReleaseDomainBoost("auction") end
         Read.active = nil
     end
 end

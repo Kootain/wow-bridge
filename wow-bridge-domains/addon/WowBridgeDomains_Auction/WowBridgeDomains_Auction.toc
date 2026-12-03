@@ -7,8 +7,11 @@
 ## X-Part-Of: WowBridge
 
 Rows.lua
+Market.lua
+Operations.lua
 Scheduler.lua
 Replicate.lua
+DumpSchedule.lua
 Queries.lua
 Read.lua
 Trade.lua

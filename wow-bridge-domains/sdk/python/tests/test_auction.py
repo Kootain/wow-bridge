@@ -37,6 +37,8 @@ class AuctionApp(FakeAppHandle):
     def call_stream(self, method: str, params: Any, **_: Any):
         assert self._client._interactive_refs > 0
         self.requests.append((method, params))
+        if method == "trade.prepare" and method not in self.responses:
+            raise CallError(ResponseStatus.NO_HANDLER, "unknown stream call")
         response = self.responses[method]
         if isinstance(response, CallError):
             raise response
@@ -79,6 +81,22 @@ def test_status_maps_daemon_snapshot_and_deltas(auction):
     assert (status.dump_phase, status.dump_processed, status.dump_total) == (3, 1200, 462285)
     client.set_state(NS, "status", {"busy_op": 1, "dump_phase": 4, "dump_processed": 2, "dump_total": 2})
     assert read.status == AuctionStatusState(busy_op=1, dump_phase=4, dump_processed=2, dump_total=2)
+
+
+@pytest.mark.parametrize(
+    ("wire", "expected"),
+    [
+        ({"open": True}, None),
+        ({"open": True, "market_house": "unknown"}, "unknown"),
+        ({"open": True, "market_house": "alliance"}, "alliance"),
+        ({"open": True, "market_house": "horde"}, "horde"),
+        ({"open": True, "market_house": "neutral"}, "neutral"),
+        ({"open": True, "market_house": "invalid"}, "unknown"),
+        ({"open": False, "market_house": "horde"}, "unknown"),
+    ],
+)
+def test_current_market_house_state(wire, expected):
+    assert AuctionStatusState.from_wire(wire).market_house == expected
 
 
 def test_one_shot_queries_decode_final_and_paged_rows(auction):
@@ -324,12 +342,22 @@ def test_state_only_subscription_and_inactive_gate(auction, monkeypatch):
     read.on_book_depth(lambda _: None)
 
 
-def test_trade_commodity_quote_confirmation_and_early_settlement(auction):
+@pytest.mark.parametrize(("prepared_quote", "allow_hardware_click"), [
+    (True, False), (True, True), (False, False), (False, True),
+])
+def test_trade_commodity_quote_confirmation_and_early_settlement(auction, prepared_quote, allow_hardware_click):
     client, app, _ = auction
     trade = AuctionDomain(client).trade
-    app.responses["buy.commodity.quote"] = [
+    quote = [
         batch(0, {"quote_token": "q1", "unit_price": 300, "total_price": 600}, final=True),
     ]
+    app.responses["buy.commodity.quote"] = [batch(0, {"ready_for_click": True}, final=True)] if prepared_quote else quote
+
+    def start(params, _kwargs):
+        assert params == {"order_id": "order-1"}
+        assert client._interactive_refs > 0
+        app.responses["buy.commodity.quote"] = quote
+        return CallResponse(ResponseStatus.OK, CodecKind.MINIPACK, b"", {"started": True})
 
     def confirm(params, _kwargs):
         assert params == {"quote_token": "q1", "order_id": "order-1"}
@@ -344,19 +372,25 @@ def test_trade_commodity_quote_confirmation_and_early_settlement(auction):
             "submitted": True, "op": "buy.commodity", "order_id": "order-1",
         })
 
+    client._call_handlers[(NS, "buy.commodity.start")] = start
     client._call_handlers[(NS, "buy.commodity.confirm")] = confirm
     receipt = trade.buy_commodity(
-        21, 2, 350, max_total_price=700, order_id="order-1", allow_hardware_click=True,
+        21, 2, 350, max_total_price=700, order_id="order-1", allow_hardware_click=allow_hardware_click,
     )
     assert receipt.ok and receipt.submitted and receipt.total_price == 600
     assert receipt.settled is not None and receipt.settled.seq == 8 and receipt.settled.lost == 1
-    assert app.requests == [("buy.commodity.quote", {
+    quote_request = {
         "order_id": "order-1", "item_id": 21, "qty": 2, "max_unit_price": 350, "max_total_price": 700,
-    })]
+    }
+    assert app.requests == [("buy.commodity.quote", {**quote_request, "prepare_hardware": True})] + (
+        [("buy.commodity.quote", quote_request)] if prepared_quote else []
+    )
     assert trade._pending == {}
     assert client.session_ops == ["acquire_interactive", "release_interactive"]
-    confirmation = next(body for channel, body in client.recorded_ext_requests if channel == "domain.action")
-    assert confirmation["method"] == "buy.commodity.confirm" and confirmation["allow_hardware_click"]
+    calls = [body for channel, body in client.recorded_ext_requests if channel == "domain.action"]
+    expected = ["buy.commodity.start", "buy.commodity.confirm"] if prepared_quote else ["buy.commodity.confirm"]
+    assert [call["method"] for call in calls] == expected
+    assert all(call["allow_hardware_click"] is allow_hardware_click for call in calls)
 
 
 @pytest.mark.parametrize("kind", ["item", "commodity"])
@@ -378,6 +412,69 @@ def test_trade_post_confirmation_and_replayed_embedded_settlement(auction, kind)
     assert method(0, 1, 21, 2, 30, order_id="p1").ok
     assert [row[1] for row in client.recorded_calls] == [op, f"{op}.confirm", op]
     assert len(trade._adapter._callbacks["auction.trade_settled"]) == 1
+
+
+def test_trade_write_waits_for_auction_slot_and_commits_with_fresh_call(auction):
+    client, app, _ = auction
+    trade = AuctionDomain(client).trade
+    app.responses["trade.prepare"] = [
+        batch(0, {"phase": "waiting_for_auction_slot"}),
+        batch(1, {"order_id": "cancel-1", "write_token": "write-permit"}, final=True),
+    ]
+    client.mock_call(NS, "cancel", {"submitted": True, "op": "cancel", "order_id": "cancel-1"})
+
+    result = trade.cancel(7, expected_item_id=21, order_id="cancel-1", wait_settled=False)
+
+    assert result.ok and result.submitted
+    params = {"auction_id": 7, "expected_item_id": 21, "order_id": "cancel-1"}
+    assert app.requests == [("trade.prepare", {**params, "op": "cancel"})]
+    assert [(method, sent) for _, method, sent, _ in client.recorded_calls] == [
+        ("cancel", {**params, "write_token": "write-permit"}),
+    ]
+    assert client.session_ops == ["acquire_interactive", "release_interactive"]
+
+
+@pytest.mark.parametrize("error", [
+    CallError(ResponseStatus.TIMEOUT_UNCERTAIN, "idle timeout"),
+    CallError(ResponseStatus.FAILED, "BUSY:auction_query"),
+    CallError(ResponseStatus.REJECTED, "reservation unavailable"),
+])
+def test_trade_prepare_failure_never_submits_a_write(auction, error):
+    client, app, _ = auction
+    trade = AuctionDomain(client).trade
+    app.responses["trade.prepare"] = error
+
+    result = trade.cancel(7, order_id="cancel-1", wait_settled=False)
+
+    assert not result.submitted and not result.is_timeout_uncertain
+    assert not client.recorded_calls
+
+
+def test_trade_prepare_returns_cached_settlement_without_a_second_write(auction):
+    client, app, _ = auction
+    trade = AuctionDomain(client).trade
+    app.responses["trade.prepare"] = [
+        batch(0, {"submitted": True, "op": "cancel", "order_id": "cancel-1", "settled": {
+            "ok": True, "op": "cancel", "order_id": "cancel-1", "auction_id": 7,
+        }}, final=True),
+    ]
+
+    result = trade.cancel(7, order_id="cancel-1")
+
+    assert result.ok and result.settled and result.settled.auction_id == 7
+    assert not client.recorded_calls
+
+
+def test_trade_prepare_missing_handler_keeps_legacy_write(auction):
+    client, app, _ = auction
+    trade = AuctionDomain(client).trade
+    app.responses["trade.prepare"] = CallError(ResponseStatus.NO_HANDLER, "unknown stream call")
+    client.mock_call(NS, "cancel", {"submitted": True, "op": "cancel", "order_id": "cancel-1"})
+
+    assert trade.cancel(7, order_id="cancel-1", wait_settled=False).submitted
+    assert [(method, sent) for _, method, sent, _ in client.recorded_calls] == [
+        ("cancel", {"auction_id": 7, "order_id": "cancel-1"}),
+    ]
 
 
 @pytest.mark.parametrize(("kind", "price_key"), [("commodity", "unit_price"), ("item", "buyout")])
@@ -437,6 +534,44 @@ def test_trade_quote_rejection_never_sends_confirmation(auction):
     result = trade.buy_commodity(21, 2, 3, order_id="order-1")
     assert result.status is ResponseStatus.REJECTED
     assert result.error == "REJECTED:price_slippage"
+    assert client.recorded_calls == []
+
+
+def test_trade_quote_start_timeout_is_a_pre_submission_failure(auction):
+    client, app, _ = auction
+    trade = AuctionDomain(client).trade
+    app.responses["buy.commodity.quote"] = [batch(0, {"ready_for_click": True}, final=True)]
+    client.mock_call(NS, "buy.commodity.start", None, status=ResponseStatus.TIMEOUT_UNCERTAIN, error="idle timeout")
+    receipt = trade.buy_commodity(21, 2, 350, order_id="order-1")
+    assert not receipt.submitted and receipt.status is ResponseStatus.FAILED
+    assert receipt.error == "TIMEOUT:commodity_quote_start"
+    assert [method for _, method, _, _ in client.recorded_calls] == ["buy.commodity.start"]
+    assert len(app.requests) == 1
+
+
+def test_trade_commodity_confirmation_timeout_remains_uncertain(auction):
+    client, app, _ = auction
+    trade = AuctionDomain(client).trade
+    app.responses["buy.commodity.quote"] = [
+        batch(0, {"quote_token": "q1", "unit_price": 300, "total_price": 600}, final=True),
+    ]
+    client.mock_call(NS, "buy.commodity.confirm", None, status=ResponseStatus.TIMEOUT_UNCERTAIN, error="idle timeout")
+    with pytest.raises(TradeUncertainError, match="idle timeout") as raised:
+        trade.buy_commodity(21, 2, 350, order_id="order-1", wait_settled=False)
+    assert raised.value.order_id == "order-1"
+    assert [method for _, method, _, _ in client.recorded_calls] == ["buy.commodity.confirm"]
+
+
+@pytest.mark.parametrize(("unit", "total"), [(351, 500), (300, 601)])
+def test_trade_quote_validates_both_caps_before_confirming(auction, unit, total):
+    client, app, _ = auction
+    trade = AuctionDomain(client).trade
+    app.responses["buy.commodity.quote"] = [
+        batch(0, {"quote_token": "q1", "unit_price": unit, "total_price": total}, final=True),
+    ]
+    receipt = trade.buy_commodity(21, 2, 350, max_total_price=600, order_id="order-1")
+    assert not receipt.submitted and receipt.status is ResponseStatus.REJECTED
+    assert receipt.error == "REJECTED:price_slippage"
     assert client.recorded_calls == []
 
 

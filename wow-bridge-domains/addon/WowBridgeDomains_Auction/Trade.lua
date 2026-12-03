@@ -7,6 +7,7 @@ NS.Trade = Trade
 -- Enable individual methods here if the client requires a separate hardware click.
 local USE_HARDWARE_CLICK_FALLBACK = {}
 local ORDER_TTL, CONFIRM_TTL, RESULT_TIMEOUT = 60, 5, 8
+local ARM_TTL, RESERVATION_WAIT_TTL, RESERVATION_PROGRESS = 12, 35, 3
 local COMMODITY_SUCCESS_GRACE = 0.2
 local OWNED_REFRESH_DELAY = 0.25
 local MAX_INTEGER = 9007199254740991
@@ -20,6 +21,7 @@ local EVENTS = {
     "AUCTION_HOUSE_SHOW_FORMATTED_NOTIFICATION", "AUCTION_HOUSE_SHOW_NOTIFICATION", "BID_ADDED", "BIDS_UPDATED",
     "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE", "COMMODITY_PRICE_UNAVAILABLE_SELF_FOUND",
     "COMMODITY_PURCHASE_FAILED", "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASED",
+    "ADDON_ACTION_BLOCKED", "ADDON_ACTION_FORBIDDEN",
 }
 
 local function integer(value, min, max)
@@ -48,10 +50,6 @@ end
 
 local function newOrder(p, op, key)
     return { order_id = p.order_id, op = op, key = key }
-end
-
-local function apiReady()
-    return WowDomains.Util.SafeBool(C_AuctionHouse and C_AuctionHouse.IsThrottledMessageSystemReady)
 end
 
 local function enoughMoney(amount)
@@ -122,28 +120,31 @@ function Trade.IsBusy()
     return Trade.active and Trade.active.order ~= nil
 end
 
-function Trade:Check(order, skipThrottleCheck)
+function Trade:Check(order, continuation, waitForSlot)
     if Trade.active ~= self or not self.open then return reject("UNREADABLE", "ah_closed") end
     if not C_AuctionHouse then return reject("UNREADABLE", "api_unavailable") end
     if WowDomains.Util.SafeBool(InCombatLockdown) then return reject("REJECTED", "in_combat") end
     if self.order and self.order ~= order then return reject("BUSY", "auction_trade") end
-    local read = NS.Read.active
-    if not self.order and read and (read.job or read.scheduler:InFlight()) then
-        return reject("BUSY", "auction_query")
+    if not waitForSlot then
+        if NS.Operations:HasRead() then return reject("BUSY", "auction_query") end
+        if not NS.Operations:CanTrade(order, continuation) then return reject("BUSY", "throttled") end
     end
-    if not skipThrottleCheck and not apiReady() then return reject("BUSY", "throttled") end
 end
 
 function Trade:Hold(order, phase, timeout)
+    if not NS.Operations:HoldTrade(order) then return false end
     self.order = order
     order.phase = phase
     order.deadline = GetTime() + timeout
     local read = NS.Read.active
     if read then read.scheduler:Pause("trade") end
+    return true
 end
 
 function Trade:Release()
+    local order = self.order
     self.order = nil
+    if order then NS.Operations:ReleaseTrade(order) end
     local read = NS.Read.active
     if read and read.open and not read.job then read.scheduler:Resume() end
 end
@@ -152,10 +153,13 @@ function Trade:Abort(reason, cancelQuote)
     local order = self.order
     local ctx = order.ctx
     order.ctx = nil
-    self:Release()
+    if order.hardware then remember(order, { quote_error = reason }) end
+    if order.writeReservation then remember(order, { write_error = reason }) end
+    order.phase = "aborting"
     if cancelQuote and self.open and not manualQuoteOpen() and C_AuctionHouse and C_AuctionHouse.CancelCommoditiesPurchase then
-        pcall(C_AuctionHouse.CancelCommoditiesPurchase)
+        NS.Operations:SendTrade(order, true, C_AuctionHouse.CancelCommoditiesPurchase)
     end
+    self:Release()
     if ctx then ctx:Fail(reason) end
 end
 
@@ -191,20 +195,60 @@ function Trade:Sweep()
         end
     end
     if now < order.deadline then
-        if order.phase == "quote_waiting" then return self:TryStartCommodityQuote() end
-        if order.reconcileAt and now >= order.reconcileAt and self.open and apiReady() then
+        if order.phase == "quote_waiting" or order.phase == "write_waiting" then
+            return self:GrantReservation(order, now)
+        end
+        if order.reconcileAt and now >= order.reconcileAt and self.open and NS.Operations:CanTrade(order, false) then
+            local reconcileAt = order.reconcileAt
             order.reconcileAt = nil
-            readable(C_AuctionHouse.QueryOwnedAuctions, {})
+            if C_AuctionHouse.QueryOwnedAuctions then
+                local started = NS.Operations:SendTrade(order, false, C_AuctionHouse.QueryOwnedAuctions, {})
+                if not started and self.order == order then order.reconcileAt = reconcileAt end
+            end
         end
         return
     end
-    if order.phase == "quote_waiting" then
-        self:Abort("BUSY:throttled", false)
+    if order.phase == "quote_waiting" or order.phase == "write_waiting" then
+        self:Abort(NS.Operations:HasRead() and "BUSY:auction_query" or "BUSY:throttled", false)
+    elseif order.phase == "quote_armed" then
+        self:Abort("REJECTED:quote_not_armed", false)
+    elseif order.phase == "write_armed" then
+        self:Abort("REJECTED:write_reservation_expired", false)
     elseif order.phase == "submitted" then
         self:Settle(false, "TIMEOUT_UNCERTAIN")
     else
         local quote = order.op == "buy.commodity"
         self:Abort("TIMEOUT:" .. (quote and "commodity_quote" or "confirmation"), quote)
+    end
+end
+
+function Trade:WaitForSlot(order, phase, ctx)
+    order.ctx = ctx
+    order.progressAt = GetTime() + RESERVATION_PROGRESS
+    if not self:Hold(order, phase, RESERVATION_WAIT_TTL) then return ctx:Fail("BUSY:auction_trade") end
+    self:GrantReservation(order, GetTime())
+end
+
+function Trade:GrantReservation(order, now)
+    local isQuote = order.phase == "quote_waiting"
+    if isQuote and manualQuoteOpen() then return self:Abort("BUSY:manual_quote", false) end
+    if not NS.Operations:CanTrade(order, false) then
+        if now >= order.progressAt then
+            order.progressAt = now + RESERVATION_PROGRESS
+            order.ctx:Yield({ phase = "waiting_for_auction_slot" })
+        end
+        return
+    end
+    local ctx = order.ctx
+    order.ctx = nil
+    if isQuote then
+        self:Hold(order, "quote_armed", ARM_TTL)
+        ctx:Finish({ ready_for_click = true })
+    else
+        nextToken = nextToken + 1
+        order.writeToken = "write-" .. nextToken
+        self:Hold(order, "write_armed", ARM_TTL)
+        ctx:Finish({ order_id = order.order_id, write_token = order.writeToken })
     end
 end
 
@@ -238,11 +282,21 @@ local function validationError(code, reason)
     return nil, { code = code, reason = reason }
 end
 
-function Trade:Submit(order, fn, args, initialPost)
+function Trade:Submit(order, fn, args, initialPost, continuation)
     if type(fn) ~= "function" then return reject("UNREADABLE", "api_unavailable") end
-    self:Hold(order, "submitted", RESULT_TIMEOUT)
+    local previousPhase, previousDeadline = order.phase, order.deadline
+    if not self:Hold(order, "submitted", RESULT_TIMEOUT) then return reject("BUSY", "auction_trade") end
     local result = remember(order, submission(order))
-    local ok, needsConfirm = pcall(fn, unpack(args, 1, args.n or #args))
+    local started, ok, needsConfirm = NS.Operations:SendTrade(order, continuation, fn, unpack(args, 1, args.n or #args))
+    if not started then
+        orders[order.order_id] = nil
+        if previousPhase then
+            order.phase, order.deadline = previousPhase, previousDeadline
+        else
+            self:Release()
+        end
+        return reject("BUSY", "throttled")
+    end
     if self.order ~= order then return result end -- The client can report a terminal event synchronously.
     if not ok then
         self:Settle(false, "TIMEOUT_UNCERTAIN:auction_api")
@@ -409,26 +463,84 @@ local function parseOrder(p, op)
     return order
 end
 
+local WRITE_OPERATIONS = { ["buy.item"] = true, cancel = true, ["post.commodity"] = true, ["post.item"] = true }
+
+function Trade:PrepareWrite(p, ctx)
+    local op = type(p) == "table" and p.op
+    local order = WRITE_OPERATIONS[op] and parseOrder(p, op)
+    if not order then return ctx:Fail("BAD_PARAMS:invalid_order") end
+    if order.floor and order.price < order.floor then return ctx:Fail("REJECTED:price_below_floor") end
+
+    local prior, code = self:Replay(order, op, order.key)
+    if code then return ctx:Fail(code .. ":" .. prior.error) end
+    if prior and prior.write_error then return ctx:Fail(prior.write_error) end
+    if prior then return ctx:Finish(prior) end
+    local pending = self.order
+    if pending and pending.order_id == order.order_id then
+        if pending.key ~= order.key then return ctx:Fail("REJECTED:order_id_mismatch") end
+        if pending.phase == "write_armed" then
+            return ctx:Finish({ order_id = pending.order_id, write_token = pending.writeToken })
+        end
+        if pending.phase == "post_confirm" then
+            return ctx:Finish({
+                submitted = false, needs_confirm = true, confirm_token = pending.token, order_id = pending.order_id,
+            })
+        end
+    end
+    local err, status = self:Check(order, false, true)
+    if err then return ctx:Fail(status .. ":" .. err.error) end
+    order.writeReservation = true
+    return self:WaitForSlot(order, "write_waiting", ctx)
+end
+
 function Trade:Write(op, p, ctx, check, apiName, initialPost)
     local order = parseOrder(p, op)
     if not order then return reject("BAD_PARAMS", "invalid_order") end
     local prior, code = self:Replay(order, op, order.key)
-    if prior then return prior, code end
+    if code then return prior, code end
+    if prior and prior.write_error then
+        return reject(prior.write_error:match("^([^:]+):") or "REJECTED", prior.write_error)
+    end
+    if prior then return prior end
     local pending = self.order
     if pending and pending.order_id == order.order_id and pending.phase == "post_confirm" then
         if pending.key ~= order.key then return reject("REJECTED", "order_id_mismatch") end
         return { submitted = false, needs_confirm = true, confirm_token = pending.token, order_id = pending.order_id }
     end
+    if p.write_token ~= nil then
+        if not pending or pending.order_id ~= order.order_id or pending.phase ~= "write_armed"
+            or not pending.writeToken or pending.writeToken ~= p.write_token then
+            return reject("REJECTED", "write_reservation_expired")
+        end
+        if pending.key ~= order.key then return reject("REJECTED", "order_id_mismatch") end
+        order = pending
+    end
     if initialPost and order.price < order.floor then return reject("REJECTED", "price_below_floor") end
+    local function releaseFailedReservation(status, reason)
+        if p.write_token ~= nil and self.order == order and order.phase == "write_armed" then
+            self:Abort(status .. ":" .. reason, false)
+        end
+    end
     return runProtected(ctx, op, function()
+        self:Sweep()
+        if p.write_token ~= nil and (self.order ~= order or order.phase ~= "write_armed") then
+            return validationError("REJECTED", "write_reservation_expired")
+        end
         local err, status = self:Check(order)
-        if err then return validationError(status, err.error) end
+        if err then
+            releaseFailedReservation(status, err.error)
+            return validationError(status, err.error)
+        end
         local used = existing(order.order_id)
         if used then return validationError("REJECTED", "order_already_submitted") end
-        return check(order)
+        local args, validation = check(order)
+        if validation then releaseFailedReservation(validation.code, validation.reason) end
+        return args, validation
     end, function(args)
         if op == "buy.item" then order.total_price = args[2] end
-        return self:Submit(order, C_AuctionHouse[apiName], args, initialPost)
+        local result, status = self:Submit(order, C_AuctionHouse[apiName], args, initialPost)
+        if status then releaseFailedReservation(status, result.error) end
+        return result, status
     end)
 end
 
@@ -442,33 +554,79 @@ function Trade:Quote(p, ctx)
     local order = newOrder(p, op, fingerprint(op, p.item_id, p.qty, p.max_unit_price, maxTotal))
     local prior, code = self:Replay(order, op, order.key)
     if code then return ctx:Fail(code .. ":" .. prior.error) end
+    if prior and prior.quote_error then return ctx:Fail(prior.quote_error) end
     if prior then return ctx:Finish(prior) end
     local pending = self.order
-    if pending and pending.order_id == order.order_id and pending.phase == "quoted" then
+    if pending and pending.order_id == order.order_id then
         if pending.key ~= order.key then return ctx:Fail("REJECTED:order_id_mismatch") end
-        return ctx:Finish(pending.quote)
+        if pending.phase == "quoted" then return ctx:Finish(pending.quote) end
+        if pending.phase == "quote_armed" and p.prepare_hardware == true then
+            return ctx:Finish({ ready_for_click = true })
+        end
+        if pending.hardware and pending.phase == "quote_pending" and not pending.ctx and p.prepare_hardware ~= true then
+            pending.ctx = ctx
+            return
+        end
+        return ctx:Fail("BUSY:auction_trade")
     end
-    local err, status = self:Check(order, true)
+    local prepared = p.prepare_hardware == true
+    local err, status = self:Check(order, false, prepared)
     if err then return ctx:Fail(status .. ":" .. err.error) end
     if manualQuoteOpen() then return ctx:Fail("BUSY:manual_quote") end
     local api = C_AuctionHouse
     if not api.StartCommoditiesPurchase or not api.ConfirmCommoditiesPurchase then
         return ctx:Fail("UNREADABLE:api_unavailable")
     end
-    order.item_id, order.qty, order.ctx = p.item_id, p.qty, ctx
+    order.item_id, order.qty = p.item_id, p.qty
     order.max_unit_price, order.max_total_price = p.max_unit_price, maxTotal
-    self:Hold(order, "quote_waiting", RESULT_TIMEOUT)
-    self:TryStartCommodityQuote()
+    order.hardware = prepared
+    if prepared then return self:WaitForSlot(order, "quote_waiting", ctx) end
+    -- This compatibility path only starts a quote in this command's input context.
+    order.ctx = ctx
+    if not self:Hold(order, "quote_pending", RESULT_TIMEOUT) then return ctx:Fail("BUSY:auction_trade") end
+    return self:BeginCommodityQuote(order)
 end
 
-function Trade:TryStartCommodityQuote()
-    if manualQuoteOpen() then return self:Abort("BUSY:manual_quote", false) end
-    if not apiReady() then return end
-    local order = self.order
+function Trade:BeginCommodityQuote(order)
     order.phase = "quote_pending"
-    if not pcall(C_AuctionHouse.StartCommoditiesPurchase, order.item_id, order.qty) and self.order == order then
+    -- Forever's own buy dialog supplies a unit price when starting the server quote.
+    order.startingQuote = true
+    local started, called, accepted = NS.Operations:SendTrade(
+        order, false, C_AuctionHouse.StartCommoditiesPurchase, order.item_id, order.qty, order.max_unit_price
+    )
+    order.startingQuote = nil
+    if self.order ~= order then return end
+    if not started then
+        self:Abort("BUSY:throttled", false)
+    elseif order.quoteBlocked then
+        self:Abort("REJECTED:quote_client_blocked", false)
+    elseif not called or WowDomains.Util.SafeVal(accepted) == false then
         self:Abort("REJECTED:quote_api", true)
     end
+end
+
+function Trade:StartPreparedQuote(p, ctx)
+    if not orderID(p) then return reject("BAD_PARAMS", "invalid_order") end
+    local order = self.order
+    local function validate()
+        self:Sweep()
+        if self.order ~= order or not order or order.order_id ~= p.order_id or order.phase ~= "quote_armed" then
+            return false, "REJECTED:quote_not_armed"
+        end
+        local err, code = self:Check(order)
+        if err then return false, code .. ":" .. err.error end
+        if manualQuoteOpen() then return false, "BUSY:manual_quote" end
+        return true
+    end
+    local function start()
+        self:Hold(order, "quote_pending", RESULT_TIMEOUT)
+        self:BeginCommodityQuote(order)
+        return { started = true }
+    end
+    if ctx.allowHardwareClick then return ctx:WithHardwareClick(validate, start, { ttlSec = CONFIRM_TTL }) end
+    local valid, reason = validate()
+    if not valid then return reject(reason:match("^([^:]+):") or "REJECTED", reason) end
+    return start()
 end
 
 function Trade:OnPrice(unit, total)
@@ -493,7 +651,7 @@ function Trade:OnPrice(unit, total)
     local ctx = order.ctx
     order.ctx = nil
     self:Hold(order, "quoted", CONFIRM_TTL)
-    ctx:Finish(order.quote)
+    if ctx then ctx:Finish(order.quote) end
 end
 
 function Trade:Confirm(op, p, ctx, apiName)
@@ -502,7 +660,9 @@ function Trade:Confirm(op, p, ctx, apiName)
     local token = quote and p.quote_token or p.confirm_token
     if type(token) ~= "string" then return reject("BAD_PARAMS", "invalid_token") end
     local submitted = existing(p.order_id)
-    if submitted and submitted.op == op and submitted.token == token then return submitted.response end
+    if submitted and submitted.response.submitted and submitted.op == op and submitted.token == token then
+        return submitted.response
+    end
     local order = self.order
     local phase = quote and "quoted" or "post_confirm"
     return runProtected(ctx, op .. ".confirm", function()
@@ -511,9 +671,11 @@ function Trade:Confirm(op, p, ctx, apiName)
             or order.order_id ~= p.order_id or order.op ~= op then
             return validationError("REJECTED", "invalid_or_expired_token")
         end
-        -- Like Forever's BuyNow button, confirmation consumes the held quote without polling the general throttle.
-        local err, code = self:Check(order, quote)
+        -- Both confirmations finish the current transaction. Only a locked commodity
+        -- quote can be confirmed while the native message system is throttled.
+        local err, code = self:Check(order, true)
         if err then return validationError(code, err.error) end
+        if not quote and NS.Operations:Throttled() then return validationError("BUSY", "throttled") end
         if not quote then return checkPost(order) end
         if manualQuoteOpen() then
             self:Abort("REJECTED:price_changed", false)
@@ -528,7 +690,7 @@ function Trade:Confirm(op, p, ctx, apiName)
         -- The client binds the last server quote to this item and quantity.
         return { order.item_id, order.qty }
     end, function(args)
-        return self:Submit(order, C_AuctionHouse[apiName], args)
+        return self:Submit(order, C_AuctionHouse[apiName], args, false, true)
     end)
 end
 
@@ -538,7 +700,8 @@ function Trade:Interrupt(reason)
     if order.phase == "submitted" then
         self:Settle(false, "TIMEOUT_UNCERTAIN:" .. reason)
     else
-        self:Abort("REJECTED:" .. reason, order.op == "buy.commodity" and order.phase ~= "quote_waiting")
+        local cancelQuote = order.op == "buy.commodity" and (order.phase == "quote_pending" or order.phase == "quoted")
+        self:Abort("REJECTED:" .. reason, cancelQuote)
     end
 end
 
@@ -582,6 +745,14 @@ function Trade:OnEvent(event, a, b, c)
     end
     local order = self.order
     if not order then return end
+    if event == "ADDON_ACTION_BLOCKED" or event == "ADDON_ACTION_FORBIDDEN" then
+        local method = WowDomains.Util.SafeVal(b)
+        if order.startingQuote and (method == nil or (type(method) == "string"
+            and (method:find("StartCommoditiesPurchase", 1, true) or method:upper() == "UNKNOWN"))) then
+            order.quoteBlocked = true
+        end
+        return
+    end
     if event == "PLAYER_REGEN_DISABLED" then
         if order.phase ~= "submitted" then self:Interrupt("in_combat") end
         return
@@ -653,6 +824,8 @@ function Trade.Mount(app)
     frame:SetScript("OnUpdate", function() trade:Sweep() end)
 
     app:HandleStreamCall("buy.commodity.quote", function(p, ctx) trade:Quote(p, ctx) end)
+    app:HandleStreamCall("trade.prepare", function(p, ctx) trade:PrepareWrite(p, ctx) end)
+    app:HandleCall("buy.commodity.start", function(p, ctx) return trade:StartPreparedQuote(p, ctx) end)
     app:HandleCall("buy.commodity.confirm", function(p, ctx)
         return trade:Confirm("buy.commodity", p, ctx, "ConfirmCommoditiesPurchase")
     end)

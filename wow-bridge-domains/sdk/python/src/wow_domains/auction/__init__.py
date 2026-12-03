@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from wow_domains.auction.read import AuctionRead
+from wow_domains.auction.scheduled_dump import ScheduledDumpFailure, ScheduledMarketDump
 from wow_domains.auction.trade import AuctionTrade, TradeUncertainError
 from wow_domains.auction.types import (
     AuctionLifecycleEvent,
@@ -95,6 +96,8 @@ __all__ = [
     "MarketDumpResult",
     "OwnedAuction",
     "PriceTier",
+    "ScheduledDumpFailure",
+    "ScheduledMarketDump",
     "TradeReceipt",
     "TradeSettledEvent",
     "TradeUncertainError",

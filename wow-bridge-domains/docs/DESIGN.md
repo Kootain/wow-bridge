@@ -221,7 +221,7 @@ WowDomains.RegisterApp({
 | **Write** | `post.commodity` | `Call` (`WithHardwareClick`) | 入参 `{ bag, slot, expected_item_id, qty, unit_price, duration }` → `{ posted: true }` | 阶段 1 校验：AH 打开、非战斗、`(bag, slot)` 物品 ID == `expected_item_id`、堆叠数 `>= qty`、`unit_price > 0`；阶段 2 硬件点击执行 `C_AuctionHouse.PostCommodity` |
 | **Write** | `post.item` | `Call` (`WithHardwareClick`) | 入参 `{ bag, slot, expected_item_id, qty, buyout, bid?, duration }` → `{ posted: true }` | 阶段 1 同上校验；阶段 2 硬件点击执行 `C_AuctionHouse.PostItem` |
 | **Write** | `cancel` | `Call` (`WithHardwareClick`) | 入参 `{ auction_id, expected_item_id? }` → `{ canceled: true }` | 校验 `C_AuctionHouse.CanCancelAuction(auction_id)` 且物品匹配后，执行 `C_AuctionHouse.CancelAuction` |
-| **Write** | `buy.commodity` | `Call` (`WithHardwareClick`) | 入参 `{ item_id, qty, max_unit_price, max_total_price }` → `{ bought: true, paid_total }` | **双阶段锁价护栏**：先调用 `StartCommoditiesPurchase` 获取服务端确认报价 `COMMODITY_PRICE_UPDATED`，强校验 `unit_price <= max_unit_price` 且 `total <= max_total_price`；若超价立即返回 `REJECTED (PRICE_CHANGED)`；通过后由硬件点击执行 `ConfirmCommoditiesPurchase` |
+| **Write** | `buy.commodity` | `CallStream` + `Call` | 入参 `{ item_id, qty, max_unit_price, max_total_price }` → 订单回执 | 准备完成后由单独的 Bridge 命令调用 `StartCommoditiesPurchase`，获取 `COMMODITY_PRICE_UPDATED`。单价和总价都在上限内才发出 `ConfirmCommoditiesPurchase`。 |
 | **Write** | `buy.item` | `Call` (`WithHardwareClick`) | 入参 `{ auction_id, expected_item_id, max_buyout }` → `{ bought: true, paid }` | 阶段 1 核对目标 `auction_id` 存在、物品匹配且 `buyout <= max_buyout`；阶段 2 硬件点击执行 `C_AuctionHouse.PlaceBid(auction_id, buyout)` |
 
 ---

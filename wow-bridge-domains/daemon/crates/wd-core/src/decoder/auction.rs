@@ -1,10 +1,10 @@
 use wb_proto::minipack::MpValue;
-use wd_types::AuctionStatusState;
+use wd_types::{AuctionMarketHouse, AuctionStatusState};
 
 use super::{mp_to_bool, mp_to_i64};
 
 /// Decode `State("domain.auction", "status")` supporting Phase 1 2-element array,
-/// full 10-element array, and legacy map format.
+/// the extended status array, and the legacy map format.
 pub fn decode_auction_status(v: &MpValue) -> Option<AuctionStatusState> {
     match v {
         MpValue::Array(arr) => {
@@ -42,6 +42,7 @@ pub fn decode_auction_status(v: &MpValue) -> Option<AuctionStatusState> {
                 dump_phase: arr.get(7).and_then(mp_to_i64).unwrap_or(0),
                 dump_processed: arr.get(8).and_then(mp_to_i64).unwrap_or(0),
                 dump_total: arr.get(9).and_then(mp_to_i64).unwrap_or(0),
+                market_house: arr.get(10).map(|house| decode_market_house(house, open)),
             })
         }
         MpValue::Map(_) => Some(AuctionStatusState {
@@ -76,7 +77,29 @@ pub fn decode_auction_status(v: &MpValue) -> Option<AuctionStatusState> {
             dump_phase: v.map_get("dump_phase").and_then(mp_to_i64).unwrap_or(0),
             dump_processed: v.map_get("dump_processed").and_then(mp_to_i64).unwrap_or(0),
             dump_total: v.map_get("dump_total").and_then(mp_to_i64).unwrap_or(0),
+            market_house: v.map_get("market_house").map(|house| {
+                decode_market_house(house, v.map_get("open").and_then(mp_to_bool) == Some(true))
+            }),
         }),
         _ => None,
+    }
+}
+
+fn decode_market_house(value: &MpValue, open: bool) -> AuctionMarketHouse {
+    use AuctionMarketHouse::{Alliance, Horde, Neutral, Unknown};
+    if !open {
+        return Unknown;
+    }
+    match value {
+        MpValue::UInt(1) => Alliance,
+        MpValue::UInt(2) => Horde,
+        MpValue::UInt(3) => Neutral,
+        MpValue::Str(name) => match name.as_str() {
+            "alliance" => Alliance,
+            "horde" => Horde,
+            "neutral" => Neutral,
+            _ => Unknown,
+        },
+        _ => Unknown,
     }
 }

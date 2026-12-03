@@ -300,13 +300,19 @@ function Scheduler:Pause(reason)
 end
 
 function Scheduler:Resume()
-    if not self.config or not self.paused or not self.read.open or self.read:Busy() then return end
+    if not self.config or not self.paused or not self.read.open or self.read:BlocksWatch() then return end
     self.paused = false
     self.read:Lifecycle("watch_resumed")
 end
 
 function Scheduler:InFlight()
     return self.inflight ~= nil
+end
+
+function Scheduler:ReleaseRequest()
+    if not self.inflight then return end
+    NS.Operations:ReleaseRead(self.inflight)
+    self.inflight = nil
 end
 
 function Scheduler:Reset()
@@ -328,7 +334,7 @@ end
 
 function Scheduler:Cleanup()
     self:Reset()
-    self.inflight = nil
+    self:ReleaseRequest()
 end
 
 function Scheduler:Miss(reason, backoff)
@@ -360,7 +366,7 @@ function Scheduler:Update()
     if inflight then
         local hintExpired = inflight.responseHintAt and now - inflight.responseHintAt >= RESPONSE_GRACE
         if not hintExpired and now < inflight.deadline then return end
-        self.inflight = nil
+        self:ReleaseRequest()
         if not hintExpired and inflight.config == self.config and self.read.open then
             self:Miss("result_timeout", true)
         end
@@ -368,7 +374,7 @@ function Scheduler:Update()
 
     local config = self.config
     if not config or self.paused or not self.read.open or now < self.nextAt
-        or not self.read:Ready() then
+        or not self.read:CanWatch() then
         return
     end
 
@@ -376,15 +382,17 @@ function Scheduler:Update()
     local index = self.schedule[cursor]
     local key = config.keys[index]
     local kind = config.items[index].kind
-    self.lastSentAt = now
-    self.nextAt = now + self.intervalSec
-    self.inflight = { config = config, index = index, round = round, deadline = now + QUERY_TIMEOUT }
-    self.cursor = cursor % #self.schedule + 1
-    if self.cursor == 1 then self.round = round + 1 end
-    self.read:MarkSent(now)
-    local ok = pcall(C_AuctionHouse.SendSearchQuery, key, kind == "item" and ITEM_SORTS or COMMODITY_SORTS, false)
-    if not ok then
-        self.inflight = nil
+    local inflight = { config = config, index = index, round = round, deadline = now + QUERY_TIMEOUT }
+    local started, ok, accepted = NS.Operations:SendRead(inflight, function()
+        self.lastSentAt = now
+        self.nextAt = now + self.intervalSec
+        self.inflight = inflight
+        self.cursor = cursor % #self.schedule + 1
+        if self.cursor == 1 then self.round = round + 1 end
+        return C_AuctionHouse.SendSearchQuery(key, kind == "item" and ITEM_SORTS or COMMODITY_SORTS, false)
+    end)
+    if started and (not ok or WowDomains.Util.SafeVal(accepted) == false) and self.inflight == inflight then
+        self:ReleaseRequest()
         self.cursor, self.round = cursor, round
         self:Miss("query_failed", true)
     end
@@ -403,7 +411,7 @@ function Scheduler:Event(event, value)
         inflight.responseHintAt = inflight.responseHintAt or GetTime()
         return
     elseif event == "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED" then
-        self.inflight = nil
+        self:ReleaseRequest()
         if config == self.config and self.read.open then self:Miss("throttled_message_dropped", true) end
         return
     end
@@ -418,7 +426,7 @@ function Scheduler:Event(event, value)
         return
     end
 
-    self.inflight = nil
+    self:ReleaseRequest()
     if config ~= self.config or not self.read.open then return end
     if WowBridge and WowBridge.GetStats and (WowBridge:GetStats().queuePackets or 0) > MAX_QUEUE_PACKETS then
         self.dropped = self.dropped + 1
@@ -439,6 +447,10 @@ function Scheduler:Event(event, value)
     end
 
     self:MatchedResponse()
+    if commodity then
+        local bestAsk = rows[1] and rows[1][1]
+        self.read.commodityBestAsks[value] = bestAsk and bestAsk > 0 and bestAsk or nil
+    end
     -- As in wow-ah, the result event tells us the authoritative market type.
     item.kind = commodity and "commodity" or "item"
     local kind = commodity and 0 or 1
@@ -484,7 +496,7 @@ local function start(scheduler, params)
     scheduler.cursor = 1
     scheduler.round = 1
     scheduler.nextAt = GetTime()
-    if read:Busy() then scheduler:Pause("busy") end
+    if read:BlocksWatch() then scheduler:Pause("busy") end
     local preview = {}
     for i, index in ipairs(scheduler.schedule) do preview[i] = config.items[index].item_id end
     return {

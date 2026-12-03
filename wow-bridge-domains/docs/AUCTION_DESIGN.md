@@ -18,8 +18,8 @@
    - 大宗商品锁价和上架确认通过独立命令执行。每条交易命令可单独启用 `WithHardwareClick` 回退。详见实机验收清单。
 4. **严格分离“写提交（Submitted）”与“服务端落盘（Settled）”**
    - `HandleCall` 返回 `{ submitted = true, order_id }` 仅代表已发往暴雪服务器；最终成交/失败由暴雪异步事件触发可靠 **`Event("trade.settled")`** 回传。
-5. **插件内单把事务互斥锁（`ahBusy`）**
-   - 交易和按需查询共享拍卖行限流槽。按需查询等在途盯盘请求返回或超时后开工，交易遇到在途查询时返回 `BUSY`。前台事务持有锁时挂起盯盘，结束后从保留的游标继续。
+5. **插件内统一调度原生请求**
+   - `Operations.lua` 在游戏内维护原生请求槽、写操作预留和下次允许发送的时间。盯盘、查询、复制和交易走同一套限流。写操作在当前原生请求到达安全边界后优先进入。
 
 ---
 
@@ -37,10 +37,13 @@
 ```text
 addon/WowBridgeDomains_Auction/
 ├── WowBridgeDomains_Auction.toc
-├── Domain.lua          -- 注册 domain.auction (read / trade) 及共享 ahBusy 互斥状态机
+├── Domain.lua          -- 注册 domain.auction (read / trade)
 ├── Rows.lua            -- 商品和单件搜索的原生卖家、拍卖编号与剩余时间字段
+├── Operations.lua      -- 共享原生请求槽、写操作预留与全局间隔
+├── Market.lua          -- 按子区域和角色阵营识别当前拍卖行
 ├── Scheduler.lua       -- 平滑加权打散排程器 (SWRR) + 1.05s 节拍 + 暴雪限流退避
 ├── Replicate.lua       -- 15 分钟全量 ReplicateItems 分帧预处理与聚合引擎
+├── DumpSchedule.lua    -- 游戏内 930 秒定时器与快照下推
 ├── Queries.lua         -- 商品、单件、浏览、自有挂单和竞价查询
 ├── Read.lua            -- auction.read 挂载：State / Stream / Event / Call / CallStream
 └── Trade.lua           -- auction.trade 挂载：5 类原子写操作 + 安全护栏 + 异步落盘事件
@@ -65,11 +68,15 @@ sdk/python/src/wow_domains/auction/
 | **`Event`** | `DATA` | `outbid` | `read` | 竞价被超 / 流拍提示 |
 | **`Event`** | `DATA` | `trade.settled` | `trade` | 暴雪服务端异步交易终态（`order_id` 关联，`repeat=3`） |
 | **`HandleQuery`** | `DATA` | `watch.status` | `read` | 同步读取当前盯盘排程、游标与轮次（本地缓存，不发暴雪请求） |
+| **`HandleQuery`** | `DATA` | `operations.status` | `read` | 本地调度器版本、限流和请求槽状态 |
 | **`HandleCall`** | `DATA` | `watch.start` / `watch.stop` | `read` | 1 次上行下发/更新加权盯盘清单或停止盯盘 |
 | **`HandleStreamCall`** | `DATA` | `dump.market` | `read` | 15 分钟 1 次全服 `ReplicateItems` + 分帧聚合流式回传 |
+| **`HandleCall` / `HandleQuery`** | `DATA` | `dump.schedule.start` / `dump.schedule.stop` / `dump.schedule.status` | `read` | 设置和查询游戏内定时器 |
+| **`Stream`** | `DATA` | `dump.scheduled` | `read` | 定时快照顺序下推，按运行 ID、批次序号和总行数校验 |
 | **`HandleStreamCall`** | `DATA` | `scan.commodity` / `scan.item` / `scan.browse` | `read` | 异步单次点查 / 分类浏览（`Yield` 分批 + `Finish`） |
 | **`HandleStreamCall`** | `DATA` | `owned.list` / `bids.list` | `read` | 异步刷新并分批回传自有挂单与竞价（对账核心） |
-| **`HandleStreamCall` / `HandleCall`** | `DATA` | `buy.commodity.quote` / `buy.commodity.confirm` | `trade` | 大宗商品两步锁价购买 |
+| **`HandleStreamCall` / `HandleCall`** | `DATA` | `buy.commodity.quote` / `buy.commodity.start` / `buy.commodity.confirm` | `trade` | 大宗商品锁价购买，启用硬件点击时单独启动报价 |
+| **`HandleStreamCall`** | `DATA` | `trade.prepare` | `trade` | 等待写入优先插入点，返回短期许可；可分批返回等待进度 |
 | **`HandleCall`** | `DATA` | `buy.item` | `trade` | 单件物品一口价/竞价购买（1 次键盘回车） |
 | **`HandleCall`** | `DATA` | `post.commodity` / `post.commodity.confirm` | `trade` | 大宗商品上架（普通 1 次回车；`needsConfirm` 自动补确认） |
 | **`HandleCall`** | `DATA` | `post.item` / `post.item.confirm` | `trade` | 单件物品上架（触发 `needsConfirm` 时补确认） |
@@ -77,6 +84,21 @@ sdk/python/src/wow_domains/auction/
 
 > **为什么异步只读查询走 `HandleStreamCall` 而非 `HandleQuery`？**  
 > `wow-bridge` 的 `HandleQuery` 为同步返回，而暴雪拍卖行查询（`SendSearchQuery`、`QueryOwnedAuctions`、`ReplicateItems`）都需等待服务端异步事件回包。统一走 `HandleStreamCall`（单次查询只需 `ctx:Finish(data)`，大结果分批 `ctx:Yield`），既不阻塞 WoW 主线程，又能持续续期 `idle_timeout`。
+
+### 3.1 调度与插入规则
+
+游戏内 Lua 是原生拍卖行操作的调度入口。Agent 和 SDK 传递请求并等待脚本发放许可。新请求至少相隔 1 秒，并检查客户端拍卖行限流是否就绪。盯盘仍采用加权游标、配置节拍和查询失败退避。已经持有报价的购买确认属于同一笔交易，可在其有效期内接续，随后的请求继续遵守全局间隔。
+
+| 顺位 | 操作 | 插入点和状态 |
+|---|---|---|
+| 1 | 购买、上架、撤单 | 先预留下一次发送机会，拦住后续读取。等当前原生读取结束后发放绑定订单和参数的短期许可。SDK 用新的 Bridge 命令提交，保留原有价格校验、回执和去重。 |
+| 2 | 即时查询、本人挂单 | 等当前原生请求结束后发起。逐页请求在页与页之间让出机会。 |
+| 3 | 全量导出 | 发起复制后等待 `REPLICATE_ITEM_LIST_UPDATE` 或超时。收到原生快照即释放请求槽，保留原始快照、当前索引和输出批次。 |
+| 4 | 实时盯盘 | 有空闲机会时读下一项。写操作插入后，从原游标继续扫描。 |
+
+全量导出的行处理和分批上传可以暂停。有待执行交易时优先让出光学传输带宽，交易结束后继续同一份快照。复制请求的 15 分钟冷却从实际发出开始计算。尚在等待游戏回包的请求必须等到匹配事件或超时，避免把同一组原生事件误配给另一操作。
+
+网页命令队列优先领取当前 Agent 的交易。有支持该调度版本的脚本时，Agent 在导出流继续接收数据的同时也能把交易交给脚本。脚本负责判定真正的发出时刻。旧插件继续使用独占的导出流程。命令进入购买、上架或撤单确认后，结算不明时继续使用原订单 ID 核对回执。
 
 ---
 
@@ -100,6 +122,8 @@ sdk/python/src/wow_domains/auction/
 
 全量快照运行时追加 `[dump_phase, dump_processed, dump_total]`，阶段依次为排队、等游戏回包、处理原生行和发送结果。处理进度以原生挂单行数计。
 
+第 11 个槽位携带当前拍卖行种类，`0` 表示未知，`1` 表示联盟，`2` 表示部落，`3` 表示中立。Lua 在拍卖行打开时先匹配旧插件的中立子区域，再判断角色阵营。拍卖行关闭或信息无法读取时返回未知。Bridge 解码保持兼容，旧数组缺少该槽位时由 SDK 返回 `None`。
+
 ---
 
 ### 4.2 市场全量 Dump：`dump_market`（`HandleStreamCall("dump.market")`）
@@ -117,16 +141,16 @@ sdk/python/src/wow_domains/auction/
   "min_qty": 1,                  // aggregate 按物品总数量过滤，raw 按挂单数量过滤
   "exclude_zero_buyout": true,   // 过滤仅竞价无一口价的拍卖单
   "exclude_pets": false,         // 是否过滤战斗宠物笼 (itemID == 82800)
-  "batch_size": 150              // 每批 Yield 的聚合商品条数 (raw 模式默认 250)
+  "batch_size": 150              // 每批最多回传的聚合商品条数，深度档较多时按字节预算提前分批 (raw 默认 250)
 }
 ```
 
 #### 执行流程与预处理
 1. **前置校验与冷却保护**：
    - AH 未打开 → `ctx:Fail("UNREADABLE:ah_closed")`；
-   - 已有事务运行 → `ctx:Fail("BUSY")`；
+   - 已有导出事务 → `ctx:Fail("BUSY")`；
    - 距上次 `last_replicate_ts` 不足 `900s` → `ctx:Fail("REJECTED:replicate_cooldown:" .. retry_after_sec)`（不盲目触发暴雪限流）；
-   - 抢占 `ahBusy = 1`（自动挂起 `watch`）。
+   - 等待统一的原生请求槽，盯盘暂时让出下一次发送机会。
 2. **触发拉取**：
    - 调用 `C_AuctionHouse.ReplicateItems()` 后等待 `REPLICATE_ITEM_LIST_UPDATE`，首包超时为 90 秒。收到首包后，插件以 20 秒检测处理停滞。SDK 默认允许连续 120 秒无批次。
 3. **分帧预处理（防卡死 / 防光学掉锁）**：
@@ -135,21 +159,29 @@ sdk/python/src/wow_domains/auction/
    - 从索引 0 开始，使用 `C_AuctionHouse.GetReplicateItemInfo(idx)` 读取数量、最低出价、一口价与物品 ID。原始挂单的剩余时段由 `GetReplicateItemTimeLeft(idx)` 提供。
      - 过滤无效记录、`exclude_zero_buyout`、`exclude_pets`、白名单 `item_ids`；
      - **`mode == "aggregate"`**：按 `item_id` 聚合：
-       - 计算每件单价 `unit = math.floor(buyoutPrice / count)`；
-       - 维护 `min_unit_price`、`total_qty`、`auction_count`；
-       - 保留按价格排序的最低 `top_levels` 档。同价位累加数量，其余价格也计入商品总数量和挂单数。
+       - 沿用 `wow-ah` `FullScanner.lua` 的价格校准。将原生一口价及其除以数量的值分别与已盯盘商品的最低单件价比较，按对数距离投票。至少两票才记住计价口径，最多取十二票，平票按件计。证据不足时当轮按件计，后续轮次可重新校准。仅判为整组价时除以数量，最终向下取整到铜。
+       - 从最低价起按件数累计，取覆盖 `ceil(总量 × 0.25)` 的价格为 `p25_price`，覆盖 `ceil(总量 × 0.50)` 的价格为 `median_price`。`l1_qty` 只计精确最低价的件数。
+       - `depth_q25` 从最低价起将不高于当前档起始价 102% 的价格合并，档价为四舍五入到铜的数量加权均价。保留覆盖 25% 的整档，最多 32 档。`top_levels` 继续返回指定数量的精确低价档。
      - **`mode == "raw"`**：原始行格式为 `[item_id, count, buyout, min_bid, time_left]`。设置 `include_details=true` 时，末尾附加原生卖家名和跨服全名。原始快照的 `time_left` 保留原生时段。
 4. **流式回传与收尾**：
    - 原始记录随扫描分批发送，聚合记录在扫描完成后分批发送。每帧最多调用一次 `ctx:Yield`，由 Layer 1 压缩并刷新 `idle_timeout`。
      ```lua
-     -- aggregate 批次项格式: [item_id, min_unit_price, total_qty, auction_count, [[p1, q1], [p2, q2], ...]]
+     -- aggregate 批次项格式: [item_id, min_unit_price, total_qty, auction_count, top_levels,
+     --                          p25_price, median_price, l1_qty, depth_q25]
+     -- top_levels 与 depth_q25 均为 [[单价, 数量], ...]
      ```
    - 末批调用 `ctx:Finish({ raw_count = total, item_count = n, elapsed_ms = ..., replicated_at = GetServerTime() })`；
-   - 从发出复制请求时开始计算 15 分钟冷却。当前会话使用单调时间，`/reload` 后从账户 SavedVariables 中的服务器时间恢复。复制接口以 `REPLICATE_ITEM_LIST_UPDATE` 表示有结果，调用返回时无法确认服务器是否已受理。事务结束后释放 `ahBusy` 并恢复盯盘。
+   - 从发出复制请求时开始计算 15 分钟冷却。当前会话使用单调时间，`/reload` 后从账户 SavedVariables 中的服务器时间恢复。收到 `REPLICATE_ITEM_LIST_UPDATE` 后即释放原生请求槽，盯盘可恢复，快照继续按批次发送。
 5. **传输完整性**
    - 队列积压时暂停发送新批次。等待复制事件、处理停滞和队列积压有独立的超时报错。当前 Layer 1 的 `CallStream` 批次走单次传输，SDK 按连续批次序号和结束汇总校验整份快照，发现缺失时抛出异常。
 
 ---
+
+#### 游戏内定时快照
+
+Agent 调用 `dump.schedule.start` 时提交 `owner` 和 `mode`。同一所有者重复开启会保留原定时进度。Lua 将开关与下次到期时间保存在 `WowDomainsDB`，每次从原生复制实际发起开始计 930 秒。到期后等待拍卖行打开、市场可识别、原生冷却结束，并通过统一调度进入复制。后续轮次直接由 Lua 触发，游戏保持拍卖行打开时可以在后台执行。
+
+快照通过 `dump.scheduled` 依次发送起始帧、数据批次和汇总帧。起始帧包含运行 ID、所有者、复制发起时的服、角色和拍卖行。SDK 校验相邻批次序号及汇总行数，Agent 接收完整快照后持久化上报。关闭定时器时，等待发送的请求被撤回，已经发起复制的一轮继续运行。
 
 ### 4.3 加权打散高频扫描：`watch_start` / `watch_stop` / `watch_status` + `Stream("book.depth")`
 
@@ -224,9 +256,9 @@ sdk/python/src/wow_domains/auction/
 
 | 场景 | 触发方式 | 所需上行次数 | 是否移动鼠标 | 是否弹暴雪确认框 |
 |---|---|---|---|---|
-| `cancel` / `buy.item` / 常规上架 | 普通 `HandleCall` | 1 次 | 否 | 实机待验 |
-| 上架触发 `needsConfirm` | `post.*` → `post.*.confirm` | 2 次，由 SDK 发起 | 否 | 实机待验 |
-| `buy.commodity`（暴雪两步锁价） | `buy.commodity.quote` → `buy.commodity.confirm` | 2 次，由 SDK 发起 | 否 | 实机待验 |
+| `cancel` / `buy.item` / 常规上架 | `trade.prepare` → 原生提交 | 2 次，由 SDK 发起 | 否 | 实机待验 |
+| 上架触发 `needsConfirm` | `trade.prepare` → `post.*` → `post.*.confirm` | 3 次，由 SDK 发起 | 否 | 实机待验 |
+| `buy.commodity`（暴雪两步锁价） | 客户端报价 → 购买确认 | 由 SDK 发起 | 报价时可选择启用 | 实机待验 |
 
 > `Trade.lua` 的 `USE_HARDWARE_CLICK_FALLBACK` 支持按写入命令启用显式点击，SDK 调用方须传入 `allow_hardware_click=True`。客户端是否接受键盘触发、是否显示原生上架警告，均以实机验收为准。
 
@@ -235,8 +267,8 @@ sdk/python/src/wow_domains/auction/
 - **统一前置校验（任意一项不通过直接拒绝，绝不调用暴雪写 API）**：
   1. `AuctionHouseFrame` 已打开（否则返回 `UNREADABLE`）；
   2. 非战斗状态 `not InCombatLockdown()`（否则返回 `REJECTED`）；
-  3. 抢占 `ahBusy = 4`（否则返回 `BUSY`），自动挂起 `watch`；
-  4. `C_AuctionHouse.IsThrottledMessageSystemReady()` 为真（否则返回 `BUSY:throttled`）；
+  3. 校验短期许可与订单参数一致，预留期间盯盘暂停；
+  4. 统一请求槽和客户端限流均允许发送（否则返回 `BUSY`）；
   5. **幂等去重**：检查 `order_id` 是否在最近 60s 已提交缓存中，若重复则直接返回原结果（防网络/超时误重发造成双倍买卖）。
 - **两段式结果模型**：
   1. `HandleCall` 同步返回 `{ submitted = true, order_id, op, ... }` 作为提交回执。同步调用抛错时回执附带 `TIMEOUT_UNCERTAIN` 结算。
@@ -257,11 +289,13 @@ sdk/python/src/wow_domains/auction/
 
 ### 5.3 5 类原子写操作详细规范
 
-#### ① 买大宗商品：`buy_commodity`（内部 `buy.commodity.quote` + `buy.commodity.confirm`）
-- **Python 顶层签名**：`buy_commodity(item_id, qty, max_unit_price, max_total_price=None, order_id=None, wait_settled=True)`
+#### ① 买大宗商品：`buy_commodity`
+- **Python 顶层签名**：`buy_commodity(item_id, qty, max_unit_price, max_total_price=None, order_id=None, wait_settled=True, allow_hardware_click=False)`
 - **Step 1 — `HandleStreamCall("buy.commodity.quote")`**（调用原生接口后异步等待报价）：
   - 入参：`{ item_id, qty, max_unit_price, max_total_price, order_id }`
-  - 等待拍卖行通用限流恢复后，调用 `C_AuctionHouse.StartCommoditiesPurchase(item_id, qty)`，异步等待 `COMMODITY_PRICE_UPDATED(unitPrice, totalPrice)` 或 `COMMODITY_PRICE_UNAVAILABLE`。等待限流和等待报价共享 8 秒期限。开始请求前收到的价格事件不归属此订单。
+  - 暂停盯盘并等待已发出的查询和拍卖行限流恢复。插件准备好后先返回 `{ ready_for_click = true }`，SDK 再发出独立的 `buy.commodity.start` 命令启动报价，随后调用 `buy.commodity.quote` 取结果。准备阶段与原生报价各有 8 秒期限。调用方也可显式开启 `allow_hardware_click`，改为由游戏内点击回调启动报价。
+  - 使用 `C_AuctionHouse.StartCommoditiesPurchase(item_id, qty, max_unit_price)` 发起请求。收到 `COMMODITY_PRICE_UPDATED(unitPrice, totalPrice)` 后分别检查两个限价。开始请求前收到的价格事件不归属此订单。
+    - WoW 在报价调用栈内报告插件拦截时，返回 `REJECTED:quote_client_blocked`。这一步没有提交购买确认。
     - 若不可用 → `CancelCommoditiesPurchase()` → `Fail("UNREADABLE:price_unavailable")`；
     - 超出单价或总价上限时拒绝并取消报价，余额不足时返回 `REJECTED:insufficient_funds`。
     - 校验通过后生成短期 `quote_token`（TTL 5s，绑定 `item_id / qty / unitPrice / totalPrice / order_id`），保持 `ahBusy` 锁并返回 `Finish({ quote_token, unit_price, total_price })`。重复的相同报价保留令牌和期限，发生变价时令牌失效。
@@ -341,11 +375,15 @@ sequenceDiagram
         Lua-->>Py: Stream("book.depth", top20)
     end
 
-    Note over Py,AH: 3. 发现机会 -> 抢占锁 -> 纯键盘两步锁价下单 -> 自动恢复盯盘
+    Note over Py,AH: 3. 提交购买请求 -> 准备报价 -> 核对限价后确认 -> 恢复盯盘
     Py->>D: SET_INTERACTIVE -> buy_commodity(A, qty=50, max_price=12500)
-    D->>Lua: /wb9 c ... buy.commodity.quote
+    D->>Lua: buy.commodity.quote {prepare_hardware=true}
     Lua->>Lua: ahBusy=4 (自动暂停 watch，保留游标)
-    Lua->>AH: StartCommoditiesPurchase(A, 50)
+    Lua-->>Py: Finish({ready_for_click=true})
+    D->>Lua: buy.commodity.start {order_id}
+    Lua->>AH: StartCommoditiesPurchase(A, 50, max_unit_price)
+    Lua-->>Py: CallResponse(OK, {started=true})
+    D->>Lua: buy.commodity.quote {order_id, item_id, qty, limits}
     AH-->>Lua: COMMODITY_PRICE_UPDATED(12400, 620000)
     Lua-->>Py: Finish({quote_token, unit_price=12400})
     D->>Lua: /wb9 c ... buy.commodity.confirm {quote_token}

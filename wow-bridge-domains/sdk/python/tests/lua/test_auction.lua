@@ -6,10 +6,13 @@ local NS = {}
 local time, frames, boosts, queued = 100, {}, 0, 0
 local money, combat, ready = 50000, false, true
 local nativeQuoteShown, bagItemGUID = false, "Item-original"
+local subzone, faction = "Orgrimmar", "Horde"
 local logs = {}
 function GetTime() return time end
 function GetServerTime() return 777 end
 function GetMoney() return money end
+function GetSubZoneText() return subzone end
+function UnitFactionGroup(unit) assert(unit == "player"); return faction end
 function InCombatLockdown() return combat end
 function debugprofilestop() return 0 end
 function CreateFrame()
@@ -43,6 +46,7 @@ C_Container = { GetContainerItemInfo = function(bag, slot)
 end }
 C_Item = { GetItemGUID = function() return bagItemGUID end }
 local streams, calls, queries, events, states, pushed = {}, {}, {}, {}, {}, {}
+local scheduledFrames, rejectScheduledRows = {}, false
 local app = {
     HandleStreamCall = function(_, key, fn) streams[key] = fn end,
     HandleCall = function(_, key, fn) calls[key] = fn end,
@@ -50,6 +54,12 @@ local app = {
     State = function(_, key, fn) states[key] = fn end,
     Emit = function(_, key, payload) events[#events+1] = { key, payload } end,
     Stream = function(_, key, payload, opts)
+        if key == "dump.scheduled" then
+            assert(opts.mode == "ordered")
+            if payload.kind == "rows" and rejectScheduledRows then return false end
+            scheduledFrames[#scheduledFrames + 1] = payload
+            return true
+        end
         assert(key == "book.depth" and opts.mode == "ordered")
         pushed[#pushed+1] = payload
         return true
@@ -57,6 +67,7 @@ local app = {
 }
 
 local lastSearch, searchCount, cancels, confirmations = nil, 0, 0, 0
+local quoteStarts = 0
 local postCount, postConfirmCount, buyCount, cancelCount = 0, 0, 0, 0
 local commodityRows = { { unitPrice = 5, quantity = 5 }, { unitPrice = 6, quantity = 4 } }
 local ownedRows = { { auctionID = 123, itemKey = { itemID = 15 }, quantity = 4, status = 0 } }
@@ -74,7 +85,10 @@ local auction = {
         lastSearch = key
         searchCount = searchCount+1
     end,
-    StartCommoditiesPurchase = function(item, qty) assert(item == 12 and qty == 3) end,
+    StartCommoditiesPurchase = function(item, qty, unitPrice)
+        assert(item == 12 and qty == 3 and unitPrice == 100)
+        quoteStarts = quoteStarts + 1
+    end,
     CancelCommoditiesPurchase = function() cancels = cancels+1 end,
     ConfirmCommoditiesPurchase = function(...)
         assert(select("#", ...) == 2)
@@ -107,9 +121,39 @@ local auction = {
     end,
 }
 C_AuctionHouse = auction
-for _, file in ipairs({ "Rows.lua", "Scheduler.lua", "Replicate.lua", "Queries.lua", "Read.lua", "Trade.lua" }) do
+for _, file in ipairs({ "Rows.lua", "Market.lua", "Operations.lua", "Scheduler.lua", "Replicate.lua", "DumpSchedule.lua", "Queries.lua", "Read.lua", "Trade.lua" }) do
     assert(loadfile(root .. "WowBridgeDomains_Auction/" .. file))("WowBridgeDomains_Auction", NS)
 end
+
+do
+    local operations = NS.Operations
+    local readOwner, tradeOwner, other = {}, {}, {}
+    local sent = 0
+    local function send()
+        sent = sent + 1
+    end
+    assert(operations:SendRead(readOwner, send))
+    assert(operations:HoldTrade(tradeOwner) and not operations:HoldTrade(other))
+    assert(not operations:CanTrade(tradeOwner, false) and not operations:CanRead())
+    operations:ReleaseRead(other)
+    assert(operations:HasRead())
+    operations:ReleaseRead(readOwner)
+    assert(not operations:CanTrade(tradeOwner, false))
+    time = time + 1
+    assert(operations:SendTrade(tradeOwner, false, send))
+    assert(not operations:SendTrade(tradeOwner, false, send))
+    assert(operations:SendTrade(tradeOwner, true, send))
+    operations:ReleaseTrade(tradeOwner)
+    assert(not operations:CanRead() and sent == 3)
+    time = time + 1
+    ready = false
+    assert(not operations:CanRead())
+    ready = true
+    local dispatched, ok, response = operations:SendRead(readOwner, function() return false end)
+    assert(dispatched and ok and response == false and not operations:HasRead())
+    time = time + 1
+end
+
 local cleanRead, cleanTrade = NS.Read.Mount(app), NS.Trade.Mount(app)
 local function step(dt)
     time = time + (dt or 1.1)
@@ -117,6 +161,36 @@ local function step(dt)
 end
 local function event(name, ...)
     for _, frame in ipairs(frames) do if frame.events[name] then frame:OnEvent(name, ...) end end
+end
+
+do
+    assert(states.status()[11] == 2)  -- Mounted while the Horde auction house was open.
+    faction = "Alliance"
+    for _, area in ipairs({ "Booty Bay", "藏宝海湾", "Gadgetzan", "加基森", "Everlook", "永望镇" }) do
+        subzone = area
+        event("AUCTION_HOUSE_SHOW")
+        assert(states.status()[11] == 3)
+    end
+    subzone = "Trade District"
+    event("AUCTION_HOUSE_SHOW")
+    assert(states.status()[11] == 1)
+    event("AUCTION_HOUSE_CLOSED")
+    assert(states.status()[11] == 0)
+
+    faction = "Neutral"
+    event("AUCTION_HOUSE_SHOW")
+    assert(states.status()[11] == 0)
+    local secret, wasSecret = {}, WowDomains.Util.IsSecret
+    WowDomains.Util.IsSecret = function(value) return value == secret or wasSecret(value) end
+    subzone, faction = secret, "Alliance"
+    assert(NS.Market.Detect() == "unknown")
+    subzone, faction = "Trade District", secret
+    assert(NS.Market.Detect() == "unknown")
+    WowDomains.Util.IsSecret = wasSecret
+
+    subzone, faction = "Orgrimmar", "Horde"
+    event("AUCTION_HOUSE_SHOW")
+    assert(states.status()[11] == 2)
 end
 local function call(method, args)
     local ctx = {
@@ -128,19 +202,28 @@ local function call(method, args)
     streams[method](args, ctx)
     return ctx
 end
+local function waitForSpacing()
+    local operations = NS.Operations
+    if not operations:HasRead() and not operations:HasTrade() then
+        time = math.max(time, operations.nextAt + 0.001)
+    end
+end
 local function receipt(key, params)
-    local result, status = calls[key](params)
+    waitForSpacing()
+    local result, status = calls[key](params, {})
     assert(not status, (status or "") .. ":" .. tostring(result.error))
     return result
 end
 local function checkError(key, params, wantedStatus, wantedReason)
-    local result, status = calls[key](params)
+    waitForSpacing()
+    local result, status = calls[key](params, {})
     assert(status == wantedStatus and result.error == wantedReason,
         key .. " returned " .. tostring(status) .. ":" .. tostring(result.error))
 end
-local function quote(id)
+local function quote(id, prepareHardware)
+    waitForSpacing()
     return call("buy.commodity.quote", { order_id = id, item_id = 12, qty = 3, max_unit_price = 100,
-        max_total_price = 200 })
+        max_total_price = 200, prepare_hardware = prepareHardware })
 end
 
 -- Control-plane reads and a non-blocking, ordered watch stream.
@@ -151,19 +234,28 @@ assert(watch.cycle_len == 11 and #watch.schedule_preview == 11)
 for i = 1, 11 do assert(watch.schedule_preview[i] ~= watch.schedule_preview[i % 11 + 1]) end
 step()
 assert(lastSearch.itemID == 12)
-local inFlight = quote("while-watch-inflight")
-assert(inFlight.error == "BUSY:auction_query")
+local legacy = quote("legacy-while-watch-inflight")
+assert(legacy.error == "BUSY:auction_query" and quoteStarts == 0)
+local preparedPrice = quote("while-watch-inflight", true)
+assert(not preparedPrice.final and not preparedPrice.error and quoteStarts == 0)
+assert(queries["watch.status"]().paused)
+event("COMMODITY_PRICE_UPDATED", 20, 60)
+assert(not preparedPrice.final, "a price event before starting the quote must not be accepted")
+step(0.1)
+assert(quoteStarts == 0 and searchCount == 1)
 event("COMMODITY_SEARCH_RESULTS_UPDATED", 12)
 assert(#pushed == 1 and #pushed[1] == 7 and pushed[1][1] == 12 and pushed[1][5] == 9)
 
 -- Read/watch remain paused for an open quote. Quotes respect both price ceilings.
-local expensive = quote("expensive")
-assert(not expensive.final and not expensive.error)
+assert(not preparedPrice.final and not preparedPrice.error)
 assert(states.status()[7] == 4 and queries["watch.status"]().paused)
 local blocked = call("scan.commodity", { item_id = 12 })
 assert(blocked.error and blocked.error:find("BUSY"))
 step()
-assert(searchCount == 1)
+assert(preparedPrice.final.ready_for_click and quoteStarts == 0)
+assert(receipt("buy.commodity.start", { order_id = "while-watch-inflight" }).started)
+assert(searchCount == 1 and quoteStarts == 1)
+local expensive = quote("while-watch-inflight")
 event("COMMODITY_PRICE_UPDATED", 99, 201)
 assert(expensive.error == "REJECTED:price_slippage" and cancels == 1)
 assert(not queries["watch.status"]().paused)
@@ -418,25 +510,27 @@ do
     local originalStart = auction.StartCommoditiesPurchase
     local originalDuration = auction.GetQuoteDurationRemaining
     local starts, beforeConfirm, nativeRemaining = 0, confirmations, 5
-    auction.StartCommoditiesPurchase = function(item, quantity)
+    auction.StartCommoditiesPurchase = function(item, quantity, unitPrice)
         assert(ready, "quote must wait for global readiness before sending the native request")
-        originalStart(item, quantity)
+        originalStart(item, quantity, unitPrice)
         starts = starts + 1
     end
     auction.GetQuoteDurationRemaining = function() return nativeRemaining end
 
     ready = false
-    local waiting = quote("quote-after-throttle")
-    assert(not waiting.error and not waiting.final and starts == 0)
+    local waitingReady = quote("quote-after-throttle", true)
+    assert(not waitingReady.error and not waitingReady.final and starts == 0)
     event("COMMODITY_PRICE_UPDATED", 49, 147)
     event("COMMODITY_PRICE_UNAVAILABLE")
     event("COMMODITY_PRICE_UNAVAILABLE_SELF_FOUND")
     step(0.35)
-    assert(not waiting.error and not waiting.final and starts == 0)
+    assert(not waitingReady.error and not waitingReady.final and starts == 0)
 
     ready = true
     step(0.35)
-    assert(not waiting.error and not waiting.final and starts == 1)
+    assert(waitingReady.final.ready_for_click and starts == 0)
+    assert(receipt("buy.commodity.start", { order_id = "quote-after-throttle" }).started and starts == 1)
+    local waiting = quote("quote-after-throttle")
     event("COMMODITY_PRICE_UPDATED", 50, 150)
     local token = waiting.final.quote_token
     event("COMMODITY_PRICE_UPDATED", 50, 150)
@@ -467,13 +561,120 @@ do
 
     ready = false
     local beforeCancels = cancels
-    local throttled = quote("quote-throttle-timeout")
-    step(8.1)
+    local throttled = quote("quote-throttle-timeout", true)
+    step(36)
     assert(throttled.error == "BUSY:throttled" and not NS.Trade.IsBusy())
     assert(starts == 3 and cancels == beforeCancels)
     ready = true
 
+    auction.StartCommoditiesPurchase = function() return false end
+    local refused = quote("native-quote-refused")
+    assert(refused.error == "REJECTED:quote_api" and not NS.Trade.IsBusy())
+
     auction.StartCommoditiesPurchase, auction.GetQuoteDurationRemaining = originalStart, originalDuration
+end
+
+-- Preparing a protected quote drains the watch before requesting a click or starting the native quote.
+do
+    local function requestClick(id)
+        local click = {}
+        calls["buy.commodity.start"]({ order_id = id }, {
+            allowHardwareClick = true,
+            WithHardwareClick = function(_, validate, execute)
+                if validate() then
+                    click.run = function()
+                        assert(validate(), "the hardware callback must still be valid at click time")
+                        return execute()
+                    end
+                end
+            end,
+        })
+        return click.run
+    end
+
+    local function startDirectly(id)
+        return calls["buy.commodity.start"]({ order_id = id }, {
+            allowHardwareClick = false,
+            WithHardwareClick = function() error("the direct start must not request a custom click") end,
+        })
+    end
+
+    local startsBefore, confirmationsBefore, searchesBefore = quoteStarts, confirmations, searchCount
+    assert(not requestClick("unprepared-hardware-quote"))
+    receipt("watch.start", { items = {{ item_id = 12 }} })
+    step()
+    assert(searchCount == searchesBefore + 1 and lastSearch.itemID == 12)
+
+    local prepared = quote("hardware-quote-too-expensive", true)
+    assert(not prepared.error and not prepared.final and queries["watch.status"]().paused)
+    assert(not requestClick("hardware-quote-too-expensive"), "the watch query is still in flight")
+    event("COMMODITY_PRICE_UPDATED", 49, 147)
+    event("COMMODITY_PRICE_UNAVAILABLE")
+    event("COMMODITY_SEARCH_RESULTS_UPDATED", 12)
+    step()
+    assert(not prepared.error and prepared.final and prepared.final.ready_for_click == true)
+    assert(quoteStarts == startsBefore and searchesBefore + 1 == searchCount)
+    assert(not requestClick("different-hardware-order"))
+
+    local click = assert(requestClick("hardware-quote-too-expensive"))
+    event("COMMODITY_PRICE_UPDATED", 49, 147)
+    assert(quoteStarts == startsBefore and confirmations == confirmationsBefore)
+    local firstStart = click()
+    assert(firstStart.started and quoteStarts == startsBefore + 1 and confirmations == confirmationsBefore)
+    assert(not requestClick("hardware-quote-too-expensive"), "replaying a start must not queue another click")
+
+    local expensive = quote("hardware-quote-too-expensive")
+    assert(not expensive.error and not expensive.final)
+    event("COMMODITY_PRICE_UPDATED", 99, 201)
+    assert(expensive.error == "REJECTED:price_slippage" and not queries["watch.status"]().paused)
+    assert(confirmations == confirmationsBefore)
+    assert(quote("hardware-quote-too-expensive").error == "REJECTED:price_slippage")
+    assert(quoteStarts == startsBefore + 1 and not requestClick("hardware-quote-too-expensive"))
+
+    local valid = quote("hardware-quote-with-early-response", true)
+    assert(valid.final and valid.final.ready_for_click == true)
+    local validClick = assert(requestClick("hardware-quote-with-early-response"))
+    assert(validClick().started and quoteStarts == startsBefore + 2)
+    event("COMMODITY_PRICE_UPDATED", 50, 150)
+    local response = quote("hardware-quote-with-early-response")
+    assert(response.final and response.final.unit_price == 50 and response.final.total_price == 150)
+    local confirm = { order_id = "hardware-quote-with-early-response", quote_token = response.final.quote_token }
+    local submitted = receipt("buy.commodity.confirm", confirm)
+    assert(submitted.submitted and confirmations == confirmationsBefore + 1)
+    event("COMMODITY_PURCHASED", 12, 3)
+    assert(submitted.settled.ok and not queries["watch.status"]().paused)
+
+    local directId = "direct-staged-quote"
+    local direct = quote(directId, true)
+    assert(direct.final and direct.final.ready_for_click and quoteStarts == startsBefore + 2)
+    local started = startDirectly(directId)
+    assert(started.started and quoteStarts == startsBefore + 3)
+    local duplicate = startDirectly(directId)
+    assert(not duplicate.started and quoteStarts == startsBefore + 3)
+    local pending = quote(directId)
+    assert(not pending.error and not pending.final)
+    event("COMMODITY_PRICE_UPDATED", 50, 150)
+    assert(pending.final and pending.final.total_price == 150 and confirmations == confirmationsBefore + 1)
+    event("COMMODITY_PRICE_UNAVAILABLE")
+    assert(not queries["watch.status"]().paused)
+
+    local blockedId = "direct-staged-quote-client-blocked"
+    local blocked = quote(blockedId, true)
+    assert(blocked.final and blocked.final.ready_for_click and queries["watch.status"]().paused)
+    local originalStart = auction.StartCommoditiesPurchase
+    local cancelsBefore = cancels
+    auction.StartCommoditiesPurchase = function(...)
+        originalStart(...)
+        event("ADDON_ACTION_BLOCKED", "WowBridgeDomains_Auction", "C_AuctionHouse.StartCommoditiesPurchase")
+        return false
+    end
+    assert(startDirectly(blockedId).started and quoteStarts == startsBefore + 4)
+    auction.StartCommoditiesPurchase = originalStart
+    local rejected = quote(blockedId)
+    assert(rejected.error == "REJECTED:quote_client_blocked" and not rejected.final)
+    assert(cancels == cancelsBefore and confirmations == confirmationsBefore + 1)
+    assert(not NS.Trade.IsBusy() and not queries["watch.status"]().paused)
+    receipt("watch.stop")
 end
 
 -- Cancellation fallback needs both a removal signal and a later complete owned snapshot.
@@ -525,6 +726,8 @@ do
         assert(not result.settled)
         local previousRefreshes = refreshes
         step(0.35)
+        assert(refreshes == previousRefreshes, "owned reconciliation must wait for shared pacing")
+        step(0.7)
         assert(not result.settled and refreshes > previousRefreshes)
         complete = false
         event("OWNED_AUCTIONS_UPDATED")
@@ -620,6 +823,7 @@ step()
 event("COMMODITY_SEARCH_RESULTS_UPDATED", 12)
 local book = pushed[#pushed]
 assert(#book == 8 and book[7][1][2] == 8 and book[8][1][5][1] == "SellerA" and book[8][2][3] == 102)
+assert(NS.Read.active.commodityBestAsks[12] == 5)
 local bookCount = #pushed
 commodityRows[1].timeLeftSeconds = 59
 step()
@@ -756,6 +960,21 @@ end
 assert(moreBrowseQueries == 6 and #fullBrowse.batches == 6)
 assert(fullBrowse.final.total_rows == 6 and fullBrowse.final.complete)
 
+-- A write can reserve the lane during a browse response, then take it before the next page.
+browseComplete = false
+local preemptedBrowse = call("scan.browse", { search_text = "item", filters = { 1 }, category = 4, max_pages = 0 })
+step()
+local browseWriter = {}
+assert(NS.Operations:HasRead() and NS.Operations:HoldTrade(browseWriter))
+assert(not NS.Operations:CanTrade(browseWriter, false) and not preemptedBrowse.error)
+event("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+assert(not NS.Operations:HasRead() and #preemptedBrowse.batches == 1)
+event("AUCTION_HOUSE_BROWSE_RESULTS_ADDED", { { itemKey = { itemID = 199 } } })
+step()
+assert(preemptedBrowse.error == "BUSY:preempted_by_trade" and not preemptedBrowse.final)
+assert(moreBrowseQueries == 6 and #preemptedBrowse.batches == 1 and NS.Operations:CanTrade(browseWriter, false))
+NS.Operations:ReleaseTrade(browseWriter)
+
 local ownedComplete, ownedQueries = false, 0
 auction.HasFullOwnedAuctionResults = function() return ownedComplete end
 auction.QueryOwnedAuctions = function(sorts)
@@ -803,15 +1022,40 @@ auction.GetReplicateItemInfo = function(index)
     return "item", nil, row[2], nil, nil, nil, nil, 1, nil, row[3], nil, nil, nil, "SellerD", "SellerD-Realm", nil, row[1]
 end
 auction.GetReplicateItemTimeLeft = function() return 2 end
+NS.Read.active.commodityBestAsks[15] = 16
 local dump = call("dump.market", { exclude_pets = true, top_levels = 1, batch_size = 1 })
 assert(states.status()[8] == 1 and replicateCalls == 0)
 step(4)
 assert(states.status()[8] == 2 and replicateCalls == 1)
 local savedReplicateAt = WowDomainsDB.auctionLastReplicateAt
 assert(savedReplicateAt == GetServerTime() and WowDomainsDB.enabledApps == enabledApps)
+
+-- A trade may queue during the native copy and run ahead of local snapshot processing.
+local savedOwnedRows = ownedRows
+ownedRows = { { auctionID = 123, itemKey = { itemID = 15 }, status = 0 } }
+local beforeCancel = cancelCount
+local queuedWrite = call("trade.prepare", {
+    op = "cancel", order_id = "cancel-during-dump", auction_id = 123, expected_item_id = 15,
+})
+step()
+assert(not queuedWrite.error and not queuedWrite.final and cancelCount == beforeCancel)
+assert(queries["operations.status"]().read_in_flight and queries["operations.status"]().trade_pending)
 event("REPLICATE_ITEM_LIST_UPDATE")
 local processing = states.status()
 assert(processing[8] == 3 and processing[9] == 0 and processing[10] == 4)
+step()
+assert(queuedWrite.final.write_token and not queries["operations.status"]().read_in_flight and #dump.batches == 0)
+local writeRequest = {
+    order_id = "cancel-during-dump", auction_id = 123, expected_item_id = 15, write_token = queuedWrite.final.write_token,
+}
+local cancelled = receipt("cancel", writeRequest)
+assert(cancelled.submitted and cancelCount == beforeCancel + 1)
+step()
+assert(#dump.batches == 0 and not dump.final and states.status()[9] == 0)
+event("AUCTION_CANCELED", 123)
+assert(cancelled.settled.ok and receipt("cancel", writeRequest).settled.ok and cancelCount == beforeCancel + 1)
+ownedRows = savedOwnedRows
+
 step()
 step()
 local sending = states.status()
@@ -820,6 +1064,7 @@ step()
 assert(dump.final.raw_count == 4 and dump.final.item_count == 1)
 local snap = dump.batches[1][1]
 assert(snap[1] == 15 and snap[2] == 15 and snap[3] == 5 and snap[4] == 2 and snap[5][1][2] == 2)
+assert(snap[6] == 15 and snap[7] == 20 and snap[8] == 2 and #snap[9] == 1 and snap[9][1][1] == 15)
 assert(call("dump.market").error:match("^REJECTED:replicate_cooldown:"))
 
 -- In-session time stays monotonic, while an addon remount must use the persisted server timestamp.
@@ -891,15 +1136,116 @@ do
     queued = 0
     assert(saturated.error == "TIMEOUT:transport_queue" and replicateCalls == 5)
 end
+
+-- One enable command drives repeated snapshots with no subsequent uplink.
+do
+    local previousRealm, previousUnitName = GetRealmName, UnitName
+    local previousSubZone, previousFaction = GetSubZoneText, UnitFactionGroup
+    GetRealmName = function() return "Forever" end
+    UnitName = function() return "WatchPlayer" end
+    GetSubZoneText = function() return "Booty Bay" end
+    UnitFactionGroup = function() return "Horde" end
+    local owner = { owner = "test-agent", mode = "aggregate" }
+    data = { { 15, 16, 120 }, { 15, 2, 106 }, { 15, 2, 102 }, { 15, 2, 104 }, { 15, 1, 100 }, { 15, 1, 100 } }
+
+    local function checkScheduledAggregate(row)
+        assert(row[1] == 15 and row[2] == 100 and row[3] == 24 and row[4] == 6)
+        assert(#row[5] == 5 and row[5][1][1] == 100 and row[5][1][2] == 2)
+        assert(row[6] == 104 and row[7] == 120 and row[8] == 2)
+        assert(#row[9] == 2 and row[9][1][1] == 101 and row[9][1][2] == 4)
+        assert(row[9][2][1] == 105 and row[9][2][2] == 4, "the bucket crossing 25% must remain whole")
+    end
+
+    event("AUCTION_HOUSE_CLOSED")
+    assert(not next(NS.Read.active.commodityBestAsks))
+    local enabled = receipt("dump.schedule.start", owner)
+    assert(enabled.enabled and enabled.interval_seconds == 930 and not enabled.running)
+    checkError("dump.schedule.stop", { owner = "other-agent" }, "BUSY", "schedule_owner")
+    step(30)
+    assert(replicateCalls == 5 and #scheduledFrames == 0)
+    event("AUCTION_HOUSE_SHOW")
+    step()
+    assert(replicateCalls == 5, "the timer must respect the native replication cooldown")
+    step(states.status()[3] + 1)
+    step()
+    assert(replicateCalls == 6 and queries["dump.schedule.status"]().running)
+    local firstDispatch = time
+    local dueAt = WowDomainsDB.auctionDumpSchedule.next_due_at
+    assert(dueAt == GetServerTime() + 930)
+    assert(queries["dump.schedule.status"]().next_due_at == dueAt)
+    event("REPLICATE_ITEM_LIST_UPDATE")
+    rejectScheduledRows = true
+    step()
+    step()
+    assert(#scheduledFrames == 1 and scheduledFrames[1].kind == "start")
+    assert(scheduledFrames[1].market_house == "neutral" and scheduledFrames[1].realm == "Forever"
+        and scheduledFrames[1].character == "WatchPlayer")
+    rejectScheduledRows = false
+    step()
+    step()
+    step()
+    assert(#scheduledFrames == 3 and scheduledFrames[2].kind == "rows" and scheduledFrames[3].kind == "finish")
+    assert(scheduledFrames[1].sequence == 0 and scheduledFrames[2].sequence == 1 and scheduledFrames[3].sequence == 2)
+    assert(scheduledFrames[3].summary.raw_count == #data and scheduledFrames[3].summary.item_count == #scheduledFrames[2].rows)
+    assert(queries["dump.schedule.status"]().last_dump_at == scheduledFrames[3].summary.replicated_at)
+    checkScheduledAggregate(scheduledFrames[2].rows[1]) -- Default per-unit with no reference price yet.
+
+    -- The next run can still discover per-stack buyout once a live unit quote is available.
+    NS.Read.active.commodityBestAsks[15] = 100
+    for _, auctionRow in ipairs(data) do auctionRow[3] = auctionRow[3] * auctionRow[2] end
+    step(firstDispatch + 928 - time)
+    step()
+    assert(replicateCalls == 6 and states.status()[3] == 0, "the schedule is 930 seconds, not the native 900-second cooldown")
+    step(2)
+    step()
+    assert(replicateCalls == 7, "the second snapshot must dispatch without an Agent command")
+    local disabled = receipt("dump.schedule.stop", owner)
+    assert(not disabled.enabled and disabled.running and disabled.finishing_in_flight)
+    event("REPLICATE_ITEM_LIST_UPDATE")
+    step()
+    step()
+    step()
+    assert(#scheduledFrames == 6 and scheduledFrames[6].kind == "finish"
+        and scheduledFrames[6].run_id ~= scheduledFrames[3].run_id)
+    checkScheduledAggregate(scheduledFrames[5].rows[1])
+    step(1000)
+    assert(replicateCalls == 7 and not queries["dump.schedule.status"]().running)
+
+    -- Stopping before the native request is sent drops the reserved read, with no cooldown or partial stream.
+    receipt("dump.schedule.start", owner)
+    step()
+    assert(states.status()[8] == 1 and not queries["dump.schedule.status"]().running)
+    receipt("dump.schedule.stop", owner)
+    step()
+    assert(replicateCalls == 7 and states.status()[3] == 0 and #scheduledFrames == 6)
+
+    -- The legacy depth cap holds even when 32 buckets do not cover a quarter of quantity.
+    data = {}
+    for price = 1100, 4300, 100 do data[#data + 1] = { 15, 1, price } end
+    data[#data + 1] = { 15, 2000, 2000 * 1000000 }
+    local capped = call("dump.market", { top_levels = 0 })
+    step()
+    event("REPLICATE_ITEM_LIST_UPDATE")
+    step()
+    step()
+    step()
+    local cappedRow = capped.batches[1][1]
+    assert(capped.final.raw_count == 34 and cappedRow[2] == 1100 and cappedRow[3] == 2033)
+    assert(#cappedRow[5] == 0 and cappedRow[6] == 1000000 and cappedRow[7] == 1000000 and cappedRow[8] == 1)
+    assert(#cappedRow[9] == 32 and cappedRow[9][1][1] == 1100 and cappedRow[9][32][1] == 4200)
+    GetRealmName, UnitName = previousRealm, previousUnitName
+    GetSubZoneText, UnitFactionGroup = previousSubZone, previousFaction
+end
 GetServerTime, WowDomainsDB = oldServerTime, oldSavedVariables
 
 -- Ambiguous shutdown preserves the order receipt but never resubmits it.
 c.order_id = "cancel-unmounted"
+local beforeUnmount = cancelCount
 local submitted = receipt("cancel", c)
 cleanTrade()
 assert(submitted.settled.reason == "TIMEOUT_UNCERTAIN:capability_stopped")
 cleanTrade = NS.Trade.Mount(app)
-assert(receipt("cancel", c).settled.reason == "TIMEOUT_UNCERTAIN:capability_stopped" and cancelCount == 3)
+assert(receipt("cancel", c).settled.reason == "TIMEOUT_UNCERTAIN:capability_stopped" and cancelCount == beforeUnmount + 1)
 
 event("CHAT_MSG_SYSTEM", "Sold |Hitem:15|h[Bag]|h.")
 assert(events[#events][1] == "sold" and events[#events][2].item_name == "Bag" and events[#events][2].item_id == 15)

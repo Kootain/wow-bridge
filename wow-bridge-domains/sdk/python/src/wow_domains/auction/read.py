@@ -8,6 +8,7 @@ from typing import Any, Literal, TypeVar
 
 from wow_bridge.types import CallError, EventMessage, ResponseStatus, StreamBatch, StreamMessage
 
+from wow_domains.auction.scheduled_dump import ScheduledDumpFailure, ScheduledMarketDump, _ScheduledDumpReceiver
 from wow_domains.auction.types import (
     AuctionLifecycleEvent,
     AuctionOutbidEvent,
@@ -45,6 +46,28 @@ class AuctionRead(CapabilityBase):
     def status(self) -> AuctionStatusState | None:
         data = self._state("status")
         return AuctionStatusState.from_wire(data) if data is not None else None
+
+    def operation_status(self, *, idle_timeout: float = 2.0) -> dict[str, Any]:
+        """Read the Lua scheduler state without issuing an auction house request."""
+        return self._query("operations.status", idle_timeout=idle_timeout, auto_interactive=True, cache_policy="refresh")
+
+    def dump_schedule_start(
+        self, owner: str, *, mode: MarketDumpMode = "aggregate", idle_timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """Enable the in-game replica timer for this owner."""
+        self._ensure_ready()
+        return self._read_call("dump.schedule.start", {"owner": owner, "mode": mode}, idle_timeout)
+
+    def dump_schedule_stop(self, owner: str, *, idle_timeout: float = 5.0) -> dict[str, Any]:
+        """Disable future scheduled replicas while any in-flight replica finishes."""
+        self._ensure_ready()
+        return self._read_call("dump.schedule.stop", {"owner": owner}, idle_timeout)
+
+    def dump_schedule_status(self, owner: str | None = None, *, idle_timeout: float = 3.0) -> dict[str, Any]:
+        """Read the current state of the in-game replica timer."""
+        params = {} if owner is None else {"owner": owner}
+        return self._query("dump.schedule.status", params, idle_timeout=idle_timeout, auto_interactive=True,
+                           cache_policy="refresh")
 
     def dump_market(
         self,
@@ -200,28 +223,51 @@ class AuctionRead(CapabilityBase):
             "heartbeat_ms": heartbeat_ms,
             "include_details": include_details,
         }
-        return WatchStartResult.from_wire(self._watch_call(method, params, idle_timeout))
+        return WatchStartResult.from_wire(self._read_call(method, params, idle_timeout))
 
     def watch_stop(self, *, idle_timeout: float = 5.0) -> None:
         self._ensure_ready()
-        self._watch_call("watch.stop", {}, idle_timeout)
+        self._read_call("watch.stop", {}, idle_timeout)
 
     def watch_status(self, *, idle_timeout: float = 3.0) -> WatchStatus:
         data = self._query("watch.status", idle_timeout=idle_timeout, auto_interactive=True, cache_policy="refresh")
         return WatchStatus.from_wire(data)
 
     def on_book_depth(self, callback: Callable[[BookDepth], None]) -> Callable[[StreamMessage], None]:
+        self._ensure_auction_streams()
+
+        def wrapped(message: StreamMessage) -> None:
+            callback(BookDepth.from_wire(wire_array(message.data), seq=message.seq))
+
+        return self._app.on_stream("book.depth")(wrapped)
+
+    def on_scheduled_dump(
+        self,
+        callback: Callable[[ScheduledMarketDump], None],
+        *,
+        owner: str | None = None,
+        on_error: Callable[[ScheduledDumpFailure], None] | None = None,
+    ) -> Callable[[StreamMessage], None]:
+        """Deliver only complete scheduled snapshots on the Bridge reader thread."""
+        self._ensure_auction_streams()
+        receiver = _ScheduledDumpReceiver(owner)
+
+        def wrapped(message: StreamMessage) -> None:
+            for result in receiver.receive(message.data):
+                if isinstance(result, ScheduledMarketDump):
+                    callback(result)
+                elif on_error is not None:
+                    on_error(result)
+
+        return self._app.on_stream("dump.scheduled")(wrapped)
+
+    def _ensure_auction_streams(self) -> None:
         from wow_domains.client import WowDomainsClient
 
         if isinstance(self._source, WowDomainsClient):
             self.check_subscription()
             self._source.enable_auction_streams()
         verify_client_subscription(self._client, self.namespace, self.capability_id, ("streams",))
-
-        def wrapped(message: StreamMessage) -> None:
-            callback(BookDepth.from_wire(wire_array(message.data), seq=message.seq))
-
-        return self._app.on_stream("book.depth")(wrapped)
 
     def on_lifecycle(
         self, callback: Callable[[AuctionLifecycleEvent], None]
@@ -267,7 +313,7 @@ class AuctionRead(CapabilityBase):
 
         return self._on_event("auction.outbid", "outbid", wrapped)
 
-    def _watch_call(self, method: str, params: dict[str, Any], idle_timeout: float) -> Any:
+    def _read_call(self, method: str, params: dict[str, Any], idle_timeout: float) -> Any:
         response = self._action(method, params, idle_timeout=idle_timeout)
         if not response.ok:
             error = response.error or (response.data.get("error") if isinstance(response.data, dict) else "")
