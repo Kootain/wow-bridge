@@ -10,13 +10,14 @@ local ORDER_TTL, CONFIRM_TTL, RESULT_TIMEOUT = 60, 5, 8
 local ARM_TTL, RESERVATION_WAIT_TTL, RESERVATION_PROGRESS = 12, 35, 3
 local COMMODITY_SUCCESS_GRACE = 0.2
 local OWNED_REFRESH_DELAY = 0.25
+local POST_REFRESH_DELAY = RESULT_TIMEOUT / 2
 local MAX_INTEGER = 9007199254740991
 local orders = {} -- Survives hot remounts.
 local nextToken = 0
 local EVENTS = {
     "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "PLAYER_REGEN_DISABLED",
     "AUCTION_CANCELED", "AUCTION_HOUSE_AUCTIONS_EXPIRED", "AUCTION_HOUSE_AUCTION_CREATED",
-    "AUCTION_HOUSE_POST_ERROR", "OWNED_AUCTIONS_UPDATED",
+    "AUCTION_HOUSE_POST_ERROR", "OWNED_AUCTIONS_UPDATED", "BAG_UPDATE_DELAYED",
     "AUCTION_HOUSE_PURCHASE_COMPLETED", "AUCTION_HOUSE_SHOW_ERROR",
     "AUCTION_HOUSE_SHOW_FORMATTED_NOTIFICATION", "AUCTION_HOUSE_SHOW_NOTIFICATION", "BID_ADDED", "BIDS_UPDATED",
     "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE", "COMMODITY_PRICE_UNAVAILABLE_SELF_FOUND",
@@ -73,13 +74,18 @@ local function auctionItemID(info)
     return key and WowDomains.Util.SafeVal(key.itemID)
 end
 
-local function ownedAuction(auctionID)
+local function ownedRows()
     local api = C_AuctionHouse
     local count = WowDomains.Util.SafeNumOrNil(api.GetNumOwnedAuctions)
-    if not api.GetOwnedAuctionInfo or not integer(count, 0) then return nil, false end
+    if api.GetOwnedAuctionInfo and integer(count, 0) then return api.GetOwnedAuctionInfo, count end
+end
+
+local function ownedAuction(auctionID)
+    local getRow, count = ownedRows()
+    if not getRow then return nil, false end
     local readableRows = true
     for i = 1, count do
-        local info = readable(api.GetOwnedAuctionInfo, i)
+        local info = readable(getRow, i)
         local id = info and WowDomains.Util.SafeVal(info.auctionID)
         if id == auctionID then return info, true end
         if not integer(id) then readableRows = false end
@@ -87,13 +93,90 @@ local function ownedAuction(auctionID)
     return nil, readableRows
 end
 
-local function matchesPost(order, auctionID)
-    local info = ownedAuction(auctionID) or readable(C_AuctionHouse.GetAuctionInfoByID, auctionID)
+local function snapshotOwnedIDs()
+    local ids = {}
+    local getRow, count = ownedRows()
+    if not getRow then return ids, false end
+    local complete = WowDomains.Util.SafeBool(C_AuctionHouse.HasFullOwnedAuctionResults)
+    for i = 1, count do
+        local info = readable(getRow, i)
+        local id = info and WowDomains.Util.SafeVal(info.auctionID)
+        if integer(id) then ids[id] = true else complete = false end
+    end
+    return ids, complete
+end
+
+local function matchesPostPrice(order, info, qty)
+    if order.unit_price then
+        local unitPrice = WowDomains.Util.SafeVal(info.unitPrice)
+        if integer(unitPrice) then return unitPrice == order.unit_price end
+    end
+    local price = WowDomains.Util.SafeVal(info.buyoutAmount)
+    if not integer(price) then return nil end
+    if price == order.price or price == order.total_price then return true end
+    return order.unit_price ~= nil and integer(qty) and price == order.unit_price * qty
+end
+
+local function matchesCreatedPost(order, auctionID)
+    local info = ownedAuction(auctionID)
+    if not info then
+        -- The ID lookup has a price but does not expose quantity on every client.
+        info = readable(C_AuctionHouse.GetAuctionInfoByID, auctionID)
+        return auctionItemID(info) == order.item_id and matchesPostPrice(order, info)
+    end
     if auctionItemID(info) ~= order.item_id then return false end
     local qty = WowDomains.Util.SafeVal(info.quantity)
-    local price = WowDomains.Util.SafeVal(info.buyoutAmount)
-    return (qty == nil or qty == order.qty)
-        and (price == nil or price == order.price or price == order.total_price)
+    if qty ~= order.qty then
+        if not order.unit_price or not integer(qty, 0, order.qty) then return false end
+        local status = Enum and Enum.AuctionStatus
+        if qty == 0 and (not status or WowDomains.Util.SafeVal(info.status) ~= status.Sold) then return false end
+    end
+    return matchesPostPrice(order, info, qty)
+end
+
+local function postStackConsumed(order)
+    local getItem = C_Container and C_Container.GetContainerItemInfo
+    if not getItem then return false end
+    local ok, item = pcall(getItem, order.bag, order.slot)
+    if not ok or WowDomains.Util.IsSecret(item) then return false end
+    local remaining = order.stack_size - order.qty
+    if item == nil then return remaining == 0 end
+    if type(item) ~= "table" or WowDomains.Util.SafeVal(item.itemID) ~= order.item_id
+        or WowDomains.Util.SafeVal(item.stackCount) ~= remaining or remaining == 0 then return false end
+    local location = ItemLocation:CreateFromBagAndSlot(order.bag, order.slot)
+    return order.item_guid and readable(C_Item and C_Item.GetItemGUID, location) == order.item_guid
+end
+
+local function findNewOwnedPost(order)
+    if not WowDomains.Util.SafeBool(C_AuctionHouse.HasFullOwnedAuctionResults) then return nil end
+    local getRow, count = ownedRows()
+    if not getRow then return nil end
+    local match
+    local status = Enum and Enum.AuctionStatus
+    if not status then return nil end
+    for i = 1, count do
+        local info = readable(getRow, i)
+        local id = info and WowDomains.Util.SafeVal(info.auctionID)
+        if not integer(id) then return nil end
+        if not order.post.priorIDs[id] then
+            local itemID = auctionItemID(info)
+            if not integer(itemID) then return nil end
+            local rowStatus = WowDomains.Util.SafeVal(info.status)
+            if itemID == order.item_id and rowStatus ~= status.Sold then
+                local qty = WowDomains.Util.SafeVal(info.quantity)
+                if rowStatus ~= status.Active or not integer(qty) then return nil end
+                if qty <= order.qty then
+                    local matchesPrice = matchesPostPrice(order, info, qty)
+                    if matchesPrice == nil then return nil end
+                    if matchesPrice then
+                        if qty ~= order.qty or (match and match ~= id) then return nil end
+                        match = id
+                    end
+                end
+            end
+        end
+    end
+    return match
 end
 
 local function manualQuoteOpen()
@@ -202,8 +285,13 @@ function Trade:Sweep()
             local reconcileAt = order.reconcileAt
             order.reconcileAt = nil
             if C_AuctionHouse.QueryOwnedAuctions then
+                local post = order.post
+                if post then post.refreshSent = true end
                 local started = NS.Operations:SendTrade(order, false, C_AuctionHouse.QueryOwnedAuctions, {})
-                if not started and self.order == order then order.reconcileAt = reconcileAt end
+                if not started and self.order == order then
+                    order.reconcileAt = reconcileAt
+                    if post then post.refreshSent = false end
+                end
             end
         end
         return
@@ -287,8 +375,14 @@ function Trade:Submit(order, fn, args, initialPost, continuation)
     local previousPhase, previousDeadline = order.phase, order.deadline
     if not self:Hold(order, "submitted", RESULT_TIMEOUT) then return reject("BUSY", "auction_trade") end
     local result = remember(order, submission(order))
+    if order.price then
+        local priorIDs, complete = snapshotOwnedIDs()
+        order.post = { priorIDs = priorIDs, complete = complete, created = {}, dispatching = true }
+        order.reconcileAt = nil
+    end
     local started, ok, needsConfirm = NS.Operations:SendTrade(order, continuation, fn, unpack(args, 1, args.n or #args))
     if not started then
+        order.post = nil
         orders[order.order_id] = nil
         if previousPhase then
             order.phase, order.deadline = previousPhase, previousDeadline
@@ -303,12 +397,23 @@ function Trade:Submit(order, fn, args, initialPost, continuation)
         return result
     end
     if initialPost and needsConfirm == true then
+        order.post = nil
         nextToken = nextToken + 1
         order.token = "post-" .. nextToken
         self:Hold(order, "post_confirm", CONFIRM_TTL)
         -- Leave the pending order in the active slot only. Nothing has been submitted.
         orders[order.order_id] = nil
         return { submitted = false, needs_confirm = true, confirm_token = order.token, order_id = order.order_id }
+    end
+    local post = order.post
+    if post then
+        post.dispatching = false
+        if next(post.created) then
+            order.reconcileAt = GetTime() + OWNED_REFRESH_DELAY
+        elseif post.complete then
+            order.reconcileAt = GetTime() + POST_REFRESH_DELAY
+        end
+        self:TrySettlePost(order)
     end
     return result
 end
@@ -337,7 +442,7 @@ local function checkPostLocation(order, bag, slot, info)
     if not kind or readable(api.GetItemCommodityStatus, location) ~= (commodity and kind.Commodity or kind.Item) then
         return validationError("REJECTED", "item_kind_mismatch")
     end
-    return { bag = bag, slot = slot, location = location, guid = guid, link = link }
+    return { bag = bag, slot = slot, location = location, guid = guid, link = link, stack_size = quantity }
 end
 
 local function selectPostLocation(order)
@@ -389,6 +494,7 @@ local function checkPost(order)
     if not enoughMoney(deposit) then return validationError("REJECTED", "insufficient_funds") end
     order.bag, order.slot = selected.bag, selected.slot
     order.item_guid, order.item_link = selected.guid, selected.link
+    order.stack_size = selected.stack_size
     if commodity then return { location, order.duration, order.qty, order.price } end
     return { location, order.duration, order.qty, order.bid, order.price, n = 5 }
 end
@@ -736,6 +842,38 @@ function Trade:OnCancelEvent(event, value, auctionID)
     end
 end
 
+function Trade:TrySettlePost(order)
+    local post = order.post
+    if post.dispatching then return end
+    for auctionID in pairs(post.created) do
+        if matchesCreatedPost(order, auctionID) then return self:Settle(true, nil, auctionID) end
+    end
+    -- Without a creation ID, corroborate the new owned row with the source-stack change.
+    if not next(post.created) and post.complete and post.ownedUpdated and postStackConsumed(order) then
+        local auctionID = findNewOwnedPost(order)
+        if auctionID then return self:Settle(true, nil, auctionID) end
+    end
+end
+
+function Trade:OnPostEvent(event, auctionID)
+    local order = self.order
+    local post = order.post
+    if event == "AUCTION_HOUSE_POST_ERROR" then
+        return self:Settle(false, "TIMEOUT_UNCERTAIN:post_error")
+    end
+    if event == "AUCTION_HOUSE_AUCTION_CREATED" and integer(auctionID) and not post.priorIDs[auctionID] then
+        if not next(post.created) and not post.dispatching and not post.refreshSent then
+            order.reconcileAt = GetTime() + OWNED_REFRESH_DELAY
+        end
+        post.created[auctionID] = true
+    elseif event == "OWNED_AUCTIONS_UPDATED" then
+        post.ownedUpdated = true
+    elseif event ~= "BAG_UPDATE_DELAYED" or not (post.complete and post.ownedUpdated) then
+        return
+    end
+    self:TrySettlePost(order)
+end
+
 function Trade:OnEvent(event, a, b, c)
     if event == "AUCTION_HOUSE_SHOW" then self.open = true; return end
     if event == "AUCTION_HOUSE_CLOSED" then
@@ -795,19 +933,8 @@ function Trade:OnEvent(event, a, b, c)
                 return self:Settle(true)
             end
         end
-    elseif op == "post.item" or op == "post.commodity" then
-        if event == "AUCTION_HOUSE_AUCTION_CREATED" and integer(a) then
-            if matchesPost(order, a) then return self:Settle(true, nil, a) end
-            if not order.created then order.reconcileAt = GetTime() + OWNED_REFRESH_DELAY end
-            order.created = order.created or {}
-            order.created[a] = true
-        elseif event == "OWNED_AUCTIONS_UPDATED" and order.created then
-            for auctionID in pairs(order.created) do
-                if matchesPost(order, auctionID) then return self:Settle(true, nil, auctionID) end
-            end
-        elseif event == "AUCTION_HOUSE_POST_ERROR" then
-            return self:Settle(false, "TIMEOUT_UNCERTAIN:post_error")
-        end
+    elseif order.post then
+        self:OnPostEvent(event, a)
     end
     if event == "AUCTION_HOUSE_SHOW_ERROR" and integer(a, 0) then
         -- The error event has no request ID, so its association cannot be confirmed.

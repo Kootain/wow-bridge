@@ -329,7 +329,7 @@ Agent 从 FAST 同步定时器状态。重连和开关回执丢失都由后续 F
 - **同步执行**：`local needsConfirm = C_AuctionHouse.PostCommodity(itemLoc, duration, qty, unit_price)`；
   - 若 `needsConfirm == true`：生成 `confirm_token`（TTL 5s），返回 `{ submitted = false, needs_confirm = true, confirm_token = ... }` → Python SDK 自动补发 `call("post.commodity.confirm", { confirm_token, order_id })` 调 `C_AuctionHouse.ConfirmPostCommodity(...)`；
   - 否则直接返回 `{ submitted = true, order_id }`；
-- **异步终态** 以 `AUCTION_HOUSE_AUCTION_CREATED` 的拍卖 ID 关联挂单。需要时查询一次自有挂单核对物品与价格。
+- **异步终态** 插件在调用游戏上架接口前记录已有的自有挂单 ID。收到新的创建 ID 后，按物品与价格核对。大宗挂单已部分成交时可以用同 ID 的剩余挂单确认。收到完整的自有挂单列表但缺少创建 ID 时，需要找到唯一新增且物品、价格、数量均匹配的在挂记录，并确认原背包格正好扣除了本次提交数量。需要时在超时前查询一次自有挂单。无法确认时返回 `TIMEOUT_UNCERTAIN`。
 
 #### ④ 上架单件物品：`post_item`（`HandleCall("post.item")`）
 - **Python 顶层签名**：`post_item(bag, slot, expected_item_id, qty, buyout, bid=None, duration=2, min_buyout=1, order_id=None, wait_settled=True)`

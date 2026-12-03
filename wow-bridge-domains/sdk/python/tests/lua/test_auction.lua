@@ -510,6 +510,176 @@ checkError("cancel", c, "REJECTED", "in_combat")
 combat = false
 receipt("watch.stop")
 
+-- Reconcile a missing creation ID from new owned rows and the submitted bag stack.
+do
+    local originalRows, originalStatus = ownedRows, Enum.AuctionStatus
+    local originalContainer = C_Container.GetContainerItemInfo
+    local originalPost, originalConfirm = auction.PostCommodity, auction.ConfirmPostCommodity
+    local originalFull, originalQuery = auction.HasFullOwnedAuctionResults, auction.QueryOwnedAuctions
+    local stack, complete, needsConfirmation
+    local posts, confirms, refreshes = 0, 0, 0
+    Enum.AuctionStatus = { Active = 0, Sold = 1 }
+    C_Container.GetContainerItemInfo = function(bag, slot)
+        if bag == 0 and slot == 1 then
+            if stack == 0 then return nil end
+            return { itemID = 12, stackCount = stack, isLocked = false, isBound = false }
+        end
+        return originalContainer(bag, slot)
+    end
+    auction.HasFullOwnedAuctionResults = function() return complete end
+    auction.QueryOwnedAuctions = function(sorts)
+        assert(type(sorts) == "table")
+        refreshes = refreshes + 1
+    end
+    auction.PostCommodity = function()
+        posts = posts + 1
+        return needsConfirmation
+    end
+    auction.ConfirmPostCommodity = function() confirms = confirms + 1 end
+
+    local function row(id, quantity, buyout, status)
+        return { auctionID = id, itemKey = { itemID = 12 }, quantity = quantity, buyoutAmount = buyout,
+            status = status or Enum.AuctionStatus.Active }
+    end
+    local function reset(count, rows)
+        stack, ownedRows, complete, needsConfirmation = count, rows or {}, true, false
+        bagItemGUID = "Item-original"
+    end
+    local function params(id)
+        return { order_id = id, bag = 0, slot = 1, expected_item_id = 12, qty = 3, unit_price = 100 }
+    end
+    local function submit(id)
+        local result = receipt("post.commodity", params(id))
+        assert(result.submitted and not result.settled)
+        return result
+    end
+    local function assertPosted(result, auctionID)
+        local outcome = result.settled
+        assert(outcome and outcome.ok and outcome.auction_id == auctionID,
+            "expected a confirmed post for " .. result.order_id)
+        assert(outcome.qty == 3 and outcome.unit_price == 100 and outcome.total_price == 300)
+    end
+    local function assertUncertain(result)
+        assert(not result.settled, "unexpected confirmation for " .. result.order_id)
+        step(8.1)
+        assert(result.settled and not result.settled.ok and result.settled.reason == "TIMEOUT_UNCERTAIN")
+    end
+
+    reset(3)
+    local fullyConsumed = submit("post-reconcile-consumed")
+    local writes, beforeRefresh = posts, refreshes
+    step(4.25)
+    assert(refreshes == beforeRefresh + 1 and posts == writes and not fullyConsumed.settled)
+    step(1)
+    assert(refreshes == beforeRefresh + 1 and posts == writes)
+    stack = 0
+    event("BAG_UPDATE_DELAYED")
+    assert(not fullyConsumed.settled)
+    ownedRows[1] = row(141, 3, 100)
+    event("OWNED_AUCTIONS_UPDATED")
+    assertPosted(fullyConsumed, 141)
+
+    reset(8)
+    needsConfirmation = true
+    local warning = receipt("post.commodity", params("post-reconcile-after-confirm"))
+    assert(warning.needs_confirm and not warning.submitted)
+    -- Updates between the warning and confirmation belong to the baseline.
+    ownedRows[1], stack = row(142, 3, 100), 11
+    event("OWNED_AUCTIONS_UPDATED")
+    local confirmed = receipt("post.commodity.confirm", {
+        order_id = "post-reconcile-after-confirm", confirm_token = warning.confirm_token,
+    })
+    assert(confirmed.submitted and not confirmed.settled and confirms == 1)
+    event("AUCTION_HOUSE_AUCTION_CREATED")
+    ownedRows[2] = row(143, 3, 300)
+    event("OWNED_AUCTIONS_UPDATED")
+    assert(not confirmed.settled)
+    stack = 8
+    event("BAG_UPDATE_DELAYED")
+    assertPosted(confirmed, 143)
+
+    reset(8, { row(144, 3, 100) })
+    local old = submit("post-reconcile-old-owned-row")
+    stack = 5
+    event("AUCTION_HOUSE_AUCTION_CREATED", 144)
+    event("OWNED_AUCTIONS_UPDATED")
+    assertUncertain(old)
+
+    reset(8)
+    local ambiguous = submit("post-reconcile-multiple-owned-rows")
+    writes = posts
+    stack, ownedRows = 5, { row(145, 3, 100), row(146, 3, 300) }
+    event("OWNED_AUCTIONS_UPDATED")
+    assertUncertain(ambiguous)
+    assert(receipt("post.commodity", params(ambiguous.order_id)).settled == ambiguous.settled and posts == writes)
+
+    reset(8)
+    complete = false
+    local noBaseline = submit("post-reconcile-incomplete-baseline")
+    stack, complete, ownedRows = 5, true, { row(147, 3, 100) }
+    event("OWNED_AUCTIONS_UPDATED")
+    assertUncertain(noBaseline)
+
+    reset(8)
+    local partialList = submit("post-reconcile-incomplete-update")
+    stack, complete, ownedRows = 5, false, { row(148, 3, 100) }
+    event("OWNED_AUCTIONS_UPDATED")
+    assertUncertain(partialList)
+
+    reset(8)
+    local noBagChange = submit("post-reconcile-unchanged-bag")
+    ownedRows[1] = row(149, 3, 100)
+    event("OWNED_AUCTIONS_UPDATED")
+    assertUncertain(noBagChange)
+
+    reset(8)
+    local replacedBagStack = submit("post-reconcile-replaced-bag-stack")
+    stack, bagItemGUID, ownedRows = 5, "Item-replacement", { row(150, 3, 100) }
+    event("OWNED_AUCTIONS_UPDATED")
+    assertUncertain(replacedBagStack)
+
+    reset(8)
+    local missingPrice = submit("post-reconcile-unreadable-price")
+    stack, ownedRows = 5, { row(151, 3), row(158, 3, 100) }
+    event("OWNED_AUCTIONS_UPDATED")
+    assertUncertain(missingPrice)
+
+    -- An explicit creation ID ties reduced commodity quantities to the original order.
+    for index, buyout in ipairs({ 100, 200, 300 }) do
+        reset(8)
+        local partial = submit("post-created-partial-" .. index)
+        local id = 151 + index
+        event("AUCTION_HOUSE_AUCTION_CREATED", id)
+        assert(not partial.settled)
+        ownedRows[1] = row(id, 2, buyout)
+        event("OWNED_AUCTIONS_UPDATED")
+        assertPosted(partial, id)
+    end
+
+    reset(8)
+    local sold = submit("post-created-sold")
+    ownedRows[1] = row(155, 0, 300, Enum.AuctionStatus.Sold)
+    event("AUCTION_HOUSE_AUCTION_CREATED", 155)
+    assertPosted(sold, 155)
+
+    reset(8)
+    local wrongPrice = submit("post-created-wrong-price")
+    ownedRows[1] = row(156, 2, 199)
+    event("AUCTION_HOUSE_AUCTION_CREATED", 156)
+    assertUncertain(wrongPrice)
+
+    reset(8)
+    local unsold = submit("post-created-active-zero-quantity")
+    ownedRows[1] = row(157, 0, 100)
+    event("AUCTION_HOUSE_AUCTION_CREATED", 157)
+    assertUncertain(unsold)
+
+    ownedRows, Enum.AuctionStatus, bagItemGUID = originalRows, originalStatus, "Item-original"
+    C_Container.GetContainerItemInfo = originalContainer
+    auction.PostCommodity, auction.ConfirmPostCommodity = originalPost, originalConfirm
+    auction.HasFullOwnedAuctionResults, auction.QueryOwnedAuctions = originalFull, originalQuery
+end
+
 -- Checkout waits for a search slot, then confirms the native quote before it expires.
 do
     local originalStart = auction.StartCommoditiesPurchase
