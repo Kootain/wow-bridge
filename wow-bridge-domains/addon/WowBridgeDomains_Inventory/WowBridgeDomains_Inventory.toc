@@ -1,0 +1,13 @@
+## Interface: 16001, 16000, 120105, 120100, 120001, 120000, 110200, 110105, 11508, 11507, 40402, 30405, 38000, 50500
+## Title: WowBridge Domains: Inventory
+## Notes: Bags, bank, equipment, currencies, loot events, and safe inventory actions (domain.inventory).
+## Version: 0.1.0
+## Dependencies: WowBridge, WowBridgeDomains_Core
+## Group: WowBridge
+## X-Part-Of: WowBridge
+
+Summary.lua
+Items.lua
+Loot.lua
+Actions.lua
+Domain.lua

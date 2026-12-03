@@ -1,0 +1,16 @@
+/*
+!/.gitignore
+!/wow-bridge/
+!/wow-bridge-domains/
+
+/wow-bridge-domains/daemon/target/
+/wow-bridge-domains/sdk/python/build/
+/wow-bridge-domains/sdk/python/dist/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.egg-info/
+*.py[cod]
+*.log
+daemon.json

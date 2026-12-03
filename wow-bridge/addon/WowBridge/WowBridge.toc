@@ -1,0 +1,16 @@
+## Interface: 16001, 16000, 120105, 120100, 120001, 120000, 110200, 110105, 11508, 11507, 40402, 30405, 38000, 50500
+## Title: WowBridge
+## Notes: Universal bidirectional optical color-block bus (Control Beacon + Dynamic Lanes + 4 Primitives)
+## Author: wow-bridge
+## Version: 0.1.0
+## SavedVariables: WowBridgeDB
+
+CRC.lua
+MiniPack.lua
+LZ.lua
+Protocol.lua
+Queue.lua
+Renderer.lua
+GlyphPanel.lua
+Uplink.lua
+Core.lua

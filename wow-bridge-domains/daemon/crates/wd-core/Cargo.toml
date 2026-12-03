@@ -1,0 +1,20 @@
+[package]
+name = "wd-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wb-types.workspace = true
+wb-proto.workspace = true
+wb-daemon.workspace = true
+wd-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rmp-serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+wb-ipc.workspace = true
+wb-tray.workspace = true

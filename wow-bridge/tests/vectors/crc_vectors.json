@@ -1,0 +1,34 @@
+[
+  {
+    "crc16": 65535,
+    "crc16_hex": "ffff",
+    "crc32": 0,
+    "crc8": 0,
+    "input_hex": "",
+    "name": "empty"
+  },
+  {
+    "crc16": 10673,
+    "crc16_hex": "29b1",
+    "crc32": 3421780262,
+    "crc8": 244,
+    "input_hex": "313233343536373839",
+    "name": "check_123456789"
+  },
+  {
+    "crc16": 3370,
+    "crc16_hex": "0d2a",
+    "crc32": 2381901147,
+    "crc8": 116,
+    "input_hex": "e6988ee4baaee79a84e5b08fe78fa0",
+    "name": "utf8_zh"
+  },
+  {
+    "crc16": 10174,
+    "crc16_hex": "27be",
+    "crc32": 4193648871,
+    "crc8": 184,
+    "input_hex": "00017f80feff",
+    "name": "binary_edges"
+  }
+]

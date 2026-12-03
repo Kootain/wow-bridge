@@ -1,0 +1,96 @@
+[
+  {
+    "base64url": "AA",
+    "encoded_hex": "00",
+    "name": "null",
+    "value": null
+  },
+  {
+    "base64url": "AQ",
+    "encoded_hex": "01",
+    "name": "bool_false",
+    "value": false
+  },
+  {
+    "base64url": "Ag",
+    "encoded_hex": "02",
+    "name": "bool_true",
+    "value": true
+  },
+  {
+    "base64url": "AwA",
+    "encoded_hex": "0300",
+    "name": "uint_zero",
+    "value": 0
+  },
+  {
+    "base64url": "A38",
+    "encoded_hex": "037f",
+    "name": "uint_127",
+    "value": 127
+  },
+  {
+    "base64url": "A4AB",
+    "encoded_hex": "038001",
+    "name": "uint_128",
+    "value": 128
+  },
+  {
+    "base64url": "A_________8P",
+    "encoded_hex": "03ffffffffffffff0f",
+    "name": "uint_max_safe53",
+    "value": 9007199254740991
+  },
+  {
+    "base64url": "BAE",
+    "encoded_hex": "0401",
+    "name": "neg_one",
+    "value": -1
+  },
+  {
+    "base64url": "BJWa7zo",
+    "encoded_hex": "04959aef3a",
+    "name": "neg_large",
+    "value": -123456789
+  },
+  {
+    "base64url": "BUAJIftURC0Y",
+    "encoded_hex": "05400921fb54442d18",
+    "name": "float_pi",
+    "value": 3.141592653589793
+  },
+  {
+    "base64url": "BgA",
+    "encoded_hex": "0600",
+    "name": "str_empty",
+    "value": ""
+  },
+  {
+    "base64url": "BhXmmI7kuq7nmoTlsI_nj6AgIzY1MzI",
+    "encoded_hex": "0615e6988ee4baaee79a84e5b08fe78fa0202336353332",
+    "name": "str_utf8_zh",
+    "value": "明亮的小珠 #6532"
+  },
+  {
+    "base64url": "BwYA3q2-7_8",
+    "encoded_hex": "070600deadbeefff",
+    "name": "bytes_raw",
+    "value": {
+      "__bytes_hex__": "00deadbeefff"
+    }
+  },
+  {
+    "base64url": "CQQGBGl0ZW0DhDMGBG5hbWUGD-aYjuS6rueahOWwj-ePoAYEdGFncwgCBgRsdXJlAgYFY291bnQDKA",
+    "encoded_hex": "090406046974656d03843306046e616d65060fe6988ee4baaee79a84e5b08fe78fa0060474616773080206046c757265020605636f756e740328",
+    "name": "nested_map",
+    "value": {
+      "count": 40,
+      "item": 6532,
+      "name": "明亮的小珠",
+      "tags": [
+        "lure",
+        true
+      ]
+    }
+  }
+]

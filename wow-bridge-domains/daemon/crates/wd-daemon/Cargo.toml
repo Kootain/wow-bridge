@@ -1,0 +1,19 @@
+[package]
+name = "wd-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wow-domains-daemon"
+path = "src/main.rs"
+
+[dependencies]
+wb-types.workspace = true
+wb-ipc.workspace = true
+wb-tray.workspace = true
+wb-daemon.workspace = true
+wd-types.workspace = true
+wd-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true

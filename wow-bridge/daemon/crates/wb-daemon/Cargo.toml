@@ -1,0 +1,30 @@
+[package]
+name = "wb-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wow-bridge-daemon"
+path = "src/main.rs"
+
+[dependencies]
+wb-types.workspace = true
+wb-proto.workspace = true
+wb-glyph.workspace = true
+wb-capture.workspace = true
+wb-input.workspace = true
+wb-tray.workspace = true
+wb-ipc.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,24 @@
+# Rust
+/daemon/target/
+**/*.rs.bk
+
+# Python
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.ruff_cache/
+**/.venv/
+**/*.egg-info/
+/sdk/python/dist/
+/sdk/python/build/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Runtime logs / local discovery files
+*.log
+daemon.json

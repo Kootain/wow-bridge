@@ -1,0 +1,38 @@
+-- WowDomains_Combat: Registers `domain.combat` with WowDomains_Core.
+local addonName, NS = ...
+
+if not _G.WowDomains then
+    return
+end
+
+WowDomains.RegisterDomain("combat", {
+    version = 1,
+    addonName = addonName or "WowBridgeDomains_Combat",
+    capabilities = {
+        vitals = {
+            tier = "none",
+            combatProtected = true,
+            mount = NS.Vitals.Mount,
+        },
+        auras = {
+            tier = "none",
+            combatProtected = true,
+            mount = NS.Auras.Mount,
+        },
+        casting = {
+            tier = "S",
+            combatProtected = false,
+            mount = NS.Casting.Mount,
+        },
+        cooldowns = {
+            tier = "none",
+            combatProtected = true,
+            mount = NS.Cooldowns.Mount,
+        },
+        events = {
+            tier = "S",
+            combatProtected = false,
+            mount = NS.Events.Mount,
+        },
+    },
+})
