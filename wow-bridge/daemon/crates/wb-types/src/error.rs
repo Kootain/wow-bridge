@@ -12,6 +12,10 @@ pub enum WbError {
     #[error("capture region out of bounds: {0}")]
     CaptureOutOfBounds(String),
 
+    /// A streaming backend has not delivered a new image since the previous poll.
+    #[error("waiting for a new capture frame")]
+    CapturePending,
+
     #[error("transient capture failure: {0}")]
     CaptureTransient(String),
 

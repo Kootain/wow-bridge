@@ -157,15 +157,16 @@ impl UplinkArbiter {
     }
 
     /// Enqueue `/wb9 sync <seq> #<crc>` on the worker when in Interactive mode.
-    pub fn request_sync_manifest(&mut self) -> WbResult<()> {
-        if !self.gate.check_ready_for_typing(true) {
+    pub fn request_sync_manifest(&mut self, incoming_command: bool) -> WbResult<()> {
+        let may_focus = incoming_command && self.gate.may_request_focus();
+        if !may_focus && !self.gate.check_ready_for_typing(true) {
             return Err(WbError::UplinkDisabled);
         }
         let seq = self.next_sync_seq;
         self.next_sync_seq = self.next_sync_seq.wrapping_add(1).max(1);
         let line = encode_sync_line(seq)?;
         self.worker
-            .enqueue_lines(0, JobKind::SyncManifest, vec![line])
+            .enqueue_lines(0, JobKind::SyncManifest, vec![line], incoming_command)
     }
 
     /// Handle `ClientMsg::Query` without blocking the optical capture loop.
@@ -248,7 +249,10 @@ impl UplinkArbiter {
             }
         };
 
-        if let Err(e) = self.worker.enqueue_lines(call_id, JobKind::Query, vec![line]) {
+        if let Err(e) = self
+            .worker
+            .enqueue_lines(call_id, JobKind::Query, vec![line], true)
+        {
             emit_query_error(
                 client_id,
                 client_req_id,
@@ -344,7 +348,10 @@ impl UplinkArbiter {
             }
         };
 
-        if let Err(e) = self.worker.enqueue_lines(call_id, JobKind::Call, lines) {
+        if let Err(e) = self
+            .worker
+            .enqueue_lines(call_id, JobKind::Call, lines, true)
+        {
             hub.send_to_client(
                 client_id,
                 ServerMsg::CallResult {
@@ -424,7 +431,7 @@ impl UplinkArbiter {
             );
             return;
         }
-        if let Err((status, reason)) = self.gate.check_ready_for_key() {
+        if let Err((status, reason)) = self.gate.check_key_admission() {
             hub.send_to_client(
                 client_id,
                 ServerMsg::PressKeyResult {
@@ -910,7 +917,11 @@ impl UplinkArbiter {
                 continue;
             }
             if let Ok(lines) = encode_sack_lines(call_id, &missing) {
-                if self.worker.enqueue_lines(call_id, JobKind::Sack, lines).is_ok() {
+                if self
+                    .worker
+                    .enqueue_lines(call_id, JobKind::Sack, lines, false)
+                    .is_ok()
+                {
                     self.sack_retransmits += 1;
                     info!(
                         call_id,
@@ -963,7 +974,7 @@ impl UplinkArbiter {
                 if let Ok(line) = encode_query_line(new_call_id, &wire_items) {
                     if self
                         .worker
-                        .enqueue_lines(new_call_id, JobKind::Query, vec![line])
+                        .enqueue_lines(new_call_id, JobKind::Query, vec![line], false)
                         .is_ok()
                     {
                         q.retries += 1;

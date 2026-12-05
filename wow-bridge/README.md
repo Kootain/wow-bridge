@@ -9,7 +9,7 @@ Universal, **business-agnostic** **World of Warcraft Addon ↔ Rust Daemon ↔ P
 | Layer | Path | Responsibility |
 |---|---|---|
 | **WoW Core Addon** | `addon/WowBridge/` | Single on-screen optical bus (`ControlBeacon` 80×16 px + registration-driven static `FAST` & `DATA` lanes + DRR multi-plugin scheduler + `GlyphPanel` `WkGlyph.ttf` `AUX_ROI` surface + `/wb9` uplink router). |
-| **Rust Daemon (8 crates)** | `daemon/` | `wb-types`, `wb-proto` (CRC / MiniPack / LZ-WB / optical color calibration & reassembly), `wb-glyph` (`[20,13]` 2 MiB LUT + FNV-1a dirty-rect cache), `wb-capture` (Windows WGC D3D11 GPU ROI background capture + GDI/PrintWindow fallback), `wb-input` (`CHAT_OPEN` closed-loop Unicode/clipboard `/wb9` injection, safe physical `press_key` with allowlist & RAII release, RAII mouse guard, `F10` kill switch), `wb-ipc` (`127.0.0.1` MessagePack hub + 128-bit token), `wb-tray`, `wb-daemon`. |
+| **Rust Daemon (8 crates)** | `daemon/` | `wb-types`, `wb-proto` (CRC / MiniPack / LZ-WB / optical color calibration & reassembly), `wb-glyph` (`[20,13]` 2 MiB LUT + FNV-1a dirty-rect cache), `wb-capture` (Windows WGC/D3D11 and macOS ScreenCaptureKit background window capture), `wb-input` (`CHAT_OPEN` closed-loop Unicode/clipboard `/wb9` injection, safe physical `press_key` with allowlist & RAII release, RAII mouse guard, `F10` kill switch), `wb-ipc` (`127.0.0.1` MessagePack hub + 128-bit token), `wb-tray`, `wb-daemon`. |
 | **Python SDK & CLI** | `sdk/python/` | Sync (`WowBridgeClient`) & Async (`AsyncWowBridgeClient`) clients, O(1) State/Glyph mirrors, `press_key()`, callbacks/iterators, and `wow-bridge` CLI (`status`, `stats`, `glyph`, `watch`, `query`, `call`, `key`, `control`). |
 | **Reference Demo Addon** | `examples/WowBridgeDemo/` | Minimal sample addon exercising all 4 optical primitives, multi-plugin DRR concurrency, two-stage hardware click, and `rows`/`aura` Glyph Canvas modules. |
 
@@ -55,6 +55,28 @@ cd ..
 wow-bridge stats --watch
 wow-bridge glyph --watch
 ```
+
+## Focus WoW on incoming commands
+
+Select **Focus WoW on Incoming Commands** in the Bridge tray menu to bring WoW
+forward when an incoming command needs game input. Bridge waits for foreground
+and optical lock before sending it. Switching apps during input aborts the command.
+Passive capture, status subscriptions and transport retries do not request focus.
+This setting starts off each time. Pass `--focus-on-command` to either daemon to
+start with it enabled, including in headless mode. Uplink permissions still apply.
+
+## macOS window capture
+
+On macOS 14 and later, start the daemon normally with Screen Recording permission.
+It tracks the WoW window by bundle ID and reads its optical data even when another
+window covers it. A minimized game pauses capture until restored. The game's
+background FPS setting limits the rate of new frames. Keyboard and mouse input
+still require foreground WoW. Run `wow-bridge status` to check for
+`macos-screencapturekit-window` and `locked`.
+
+The same defaults apply to `wow-domains-daemon`. Use `--window-title` to select a
+specific WoW window by title. Older macOS versions use display capture and need
+the optical blocks to remain visible.
 
 ## Verification Suites
 

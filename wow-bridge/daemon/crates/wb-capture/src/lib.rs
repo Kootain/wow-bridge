@@ -29,7 +29,7 @@ pub fn create_capture_backend(config: &CaptureConfig) -> WbResult<Box<dyn Captur
             }
             #[cfg(target_os = "macos")]
             {
-                Ok(Box::new(macos::MacOsCapture::new(config)?))
+                macos::create_backend(config)
             }
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {

@@ -1,10 +1,10 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc, RwLock};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc as tokio_mpsc;
-use tracing::{debug, warn};
+use tracing::debug;
 use wb_types::capture::Region;
 use wb_types::input::{ClickTarget, KeyPressSpec, UplinkInjector, UplinkMode};
 use wb_types::proto::ResponseStatus;
@@ -12,6 +12,7 @@ use wb_types::{WbError, WbResult};
 
 use crate::optical::OpticalTelemetry;
 
+const FOCUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const KILL_SWITCH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Lock-free live safety gate shared between the optical capture loop and the dedicated
@@ -21,6 +22,9 @@ const KILL_SWITCH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// directly against `GetForegroundWindow()`), `wb-input`'s per-chunk `check_ready()` callback
 /// immediately observes focus loss, mode changes, pause, or shutdown mid-typing.
 pub struct LiveUplinkGate {
+    focus_on_command: AtomicBool,
+    // Only the serialized input worker can have an activation outstanding.
+    pending_focus: Mutex<Option<(Instant, std_mpsc::SyncSender<bool>)>>,
     interactive: AtomicBool,
     paused: AtomicBool,
     foreground_ok: AtomicBool,
@@ -41,6 +45,8 @@ impl LiveUplinkGate {
         native_foreground_probe: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
+            focus_on_command: AtomicBool::new(false),
+            pending_focus: Mutex::new(None),
             interactive: AtomicBool::new(initial_mode == UplinkMode::Interactive),
             paused: AtomicBool::new(false),
             foreground_ok: AtomicBool::new(false),
@@ -53,6 +59,63 @@ impl LiveUplinkGate {
             expected_window_title,
             native_foreground_probe,
         })
+    }
+
+    pub fn set_focus_on_command(&self, enabled: bool) {
+        self.focus_on_command.store(enabled, Ordering::Release);
+    }
+
+    pub fn focus_on_command(&self) -> bool {
+        self.focus_on_command.load(Ordering::Acquire)
+    }
+
+    pub(super) fn may_request_focus(&self) -> bool {
+        self.focus_on_command()
+            && self.mode() == UplinkMode::Interactive
+            && !self.paused.load(Ordering::Acquire)
+            && !self.shutdown.load(Ordering::Acquire)
+            && !self.is_kill_switch_pressed()
+            && self.optical_chat_open() != Some(true)
+    }
+
+    // Run on the capture thread so the OS receives the same window the decoder tracks.
+    pub fn service_focus_request(&self, activate: impl FnOnce() -> bool) {
+        if !self.focus_on_command() {
+            return;
+        }
+        let request = self.pending_focus.lock().unwrap().take();
+        if let Some((deadline, reply)) = request {
+            let accepted = Instant::now() < deadline && self.may_request_focus() && activate();
+            let _ = reply.try_send(accepted);
+        }
+    }
+
+    // Called once per incoming game command. Per-chunk checks and continuations
+    // only observe focus, so switching apps mid-command immediately stops input.
+    fn prepare_command(&self, deadline: Instant, kill_pressed: impl Fn() -> bool) -> WbResult<()> {
+        if !self.may_request_focus() || kill_pressed() || self.check_ready_for_typing(true) {
+            return Ok(());
+        }
+        let (reply, result) = std_mpsc::sync_channel(1);
+        *self.pending_focus.lock().unwrap() = Some((deadline, reply));
+        let mut accepted = false;
+        while Instant::now() < deadline && self.may_request_focus() && !kill_pressed() {
+            if !accepted {
+                match result.try_recv() {
+                    Ok(true) => accepted = true,
+                    Ok(false) | Err(std_mpsc::TryRecvError::Disconnected) => break,
+                    Err(std_mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if accepted && self.check_ready_for_typing(true) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.pending_focus.lock().unwrap().take();
+        Err(WbError::UplinkAborted(
+            "WoW did not become ready in the foreground".into(),
+        ))
     }
 
     pub fn set_mode(&self, mode: UplinkMode) {
@@ -162,6 +225,14 @@ impl LiveUplinkGate {
     /// requires Interactive mode, not paused/shutting down, live WoW foreground,
     /// Control Beacon locked, AND WoW chat box closed (`chat_open == false`).
     pub fn check_ready_for_key(&self) -> Result<(), (ResponseStatus, &'static str)> {
+        self.check_key_state(false)
+    }
+
+    pub fn check_key_admission(&self) -> Result<(), (ResponseStatus, &'static str)> {
+        self.check_key_state(self.may_request_focus())
+    }
+
+    fn check_key_state(&self, allow_focus: bool) -> Result<(), (ResponseStatus, &'static str)> {
         if !self.interactive.load(Ordering::Acquire) {
             return Err((ResponseStatus::UplinkDisabled, "daemon is in ReadOnly mode"));
         }
@@ -171,13 +242,13 @@ impl LiveUplinkGate {
         if self.shutdown.load(Ordering::Acquire) {
             return Err((ResponseStatus::Failed, "daemon is shutting down"));
         }
-        if !self.foreground_ok.load(Ordering::Acquire)
+        if !allow_focus && (!self.foreground_ok.load(Ordering::Acquire)
             || (self.native_foreground_probe
-                && !live_os_foreground_matches(&self.expected_window_title))
+                && !live_os_foreground_matches(&self.expected_window_title)))
         {
             return Err((ResponseStatus::Rejected, "WoW window is not in foreground"));
         }
-        if !self.beacon_locked.load(Ordering::Acquire) {
+        if !allow_focus && !self.beacon_locked.load(Ordering::Acquire) {
             return Err((
                 ResponseStatus::Rejected,
                 "Control Beacon is not locked (cannot verify CHAT_OPEN)",
@@ -219,6 +290,7 @@ enum WorkerJob {
         call_id: u16,
         kind: JobKind,
         lines: Vec<String>,
+        incoming_command: bool,
     },
     Click {
         call_id: u16,
@@ -270,9 +342,18 @@ impl UplinkWorker {
                         call_id,
                         kind,
                         lines,
+                        incoming_command,
                     } => {
                         let t0 = Instant::now();
-                        let res = execute_lines(injector.as_mut(), &worker_gate, &lines);
+                        let ready = if incoming_command {
+                            worker_gate.prepare_command(t0 + FOCUS_TIMEOUT, || {
+                                injector.is_kill_switch_pressed()
+                            })
+                        } else {
+                            Ok(())
+                        };
+                        let res = ready
+                            .and_then(|()| execute_lines(injector.as_mut(), &worker_gate, &lines));
                         let inject_ms = t0.elapsed().as_secs_f32() * 1000.0;
                         worker_gate.queue_depth.fetch_sub(1, Ordering::AcqRel);
                         let _ = out_tx.send(WorkerOutcome {
@@ -336,7 +417,13 @@ impl UplinkWorker {
         )
     }
 
-    pub fn enqueue_lines(&self, call_id: u16, kind: JobKind, lines: Vec<String>) -> WbResult<()> {
+    pub fn enqueue_lines(
+        &self,
+        call_id: u16,
+        kind: JobKind,
+        lines: Vec<String>,
+        incoming_command: bool,
+    ) -> WbResult<()> {
         self.gate.queue_depth.fetch_add(1, Ordering::AcqRel);
         if self
             .tx
@@ -344,6 +431,7 @@ impl UplinkWorker {
                 call_id,
                 kind,
                 lines,
+                incoming_command,
             })
             .is_err()
         {
@@ -439,13 +527,19 @@ fn execute_key(
     spec: &KeyPressSpec,
     deadline: Instant,
 ) -> (WbResult<()>, Option<ResponseStatus>) {
-    if Instant::now() > deadline {
+    let ready = gate.prepare_command(deadline.min(Instant::now() + FOCUS_TIMEOUT), || {
+        injector.is_kill_switch_pressed()
+    });
+    if Instant::now() >= deadline {
         return (
             Err(WbError::UplinkAborted(
-                "key press TTL expired while queued".into(),
+                "key press TTL expired before input".into(),
             )),
             Some(ResponseStatus::Expired),
         );
+    }
+    if let Err(error) = ready {
+        return (Err(error), Some(ResponseStatus::Rejected));
     }
     if let Err((status, reason)) = gate.check_ready_for_key() {
         return (Err(WbError::UplinkAborted(reason.into())), Some(status));
@@ -481,7 +575,7 @@ fn live_os_foreground_matches(expected_title: &str) -> bool {
             .filter(|s| !s.is_empty())
             .any(|needle| title_lower.contains(&needle));
         if !ok {
-            warn!(
+            tracing::warn!(
                 foreground_title = %title,
                 expected = %expected_title,
                 "live Win32 foreground probe detected focus shift; aborting uplink"
@@ -562,6 +656,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_incoming_commands_request_focus_and_wait_for_confirmation() {
+        let gate = LiveUplinkGate::new(UplinkMode::Interactive, String::new(), false);
+        gate.set_beacon_locked(true);
+        let typed = Arc::new(AtomicUsize::new(0));
+        let injector = SlowCountingInjector {
+            chunks_typed: typed.clone(),
+            chunk_sleep: Duration::ZERO,
+        };
+        let (mut worker, mut outcomes) = UplinkWorker::spawn(Box::new(injector), gate.clone());
+        let line = || vec!["/wb9 test".to_owned()];
+        // Neither an ordinary command with the default setting nor a recovery
+        // packet with the setting enabled can activate the background game.
+        for (enabled, incoming) in [(false, true), (true, false)] {
+            gate.set_focus_on_command(enabled);
+            worker
+                .enqueue_lines(1, JobKind::Query, line(), incoming)
+                .unwrap();
+            assert!(outcomes.recv().await.unwrap().result.is_err());
+            gate.service_focus_request(|| panic!("unexpected activation"));
+        }
+
+        for accept in [false, true] {
+            worker
+                .enqueue_lines(2, JobKind::Call, line(), true)
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let mut requested = false;
+                while !requested {
+                    gate.service_focus_request(|| {
+                        requested = true;
+                        accept
+                    });
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(typed.load(Ordering::Acquire), 0);
+            if accept {
+                assert!(outcomes.try_recv().is_err());
+                gate.set_foreground_ok(true);
+            }
+            assert_eq!(outcomes.recv().await.unwrap().result.is_ok(), accept);
+        }
+        assert!(typed.load(Ordering::Acquire) > 0);
+        worker.shutdown();
+    }
+
+    #[tokio::test]
     async fn live_gate_aborts_mid_flight_when_focus_drops_on_worker_thread() {
         let gate = LiveUplinkGate::new(UplinkMode::Interactive, String::new(), false);
         gate.set_foreground_ok(true);
@@ -577,9 +720,10 @@ mod tests {
         // 40 chars -> 5 chunks * 25ms = 125ms if uninterrupted.
         let line = "/wb9 q 1 demo:bag.free ~ #1234567890abcd".to_string();
         worker
-            .enqueue_lines(7, JobKind::Query, vec![line])
+            .enqueue_lines(7, JobKind::Query, vec![line], true)
             .expect("enqueue");
 
+        gate.set_focus_on_command(true);
         // Wait ~35ms (1-2 chunks typed), then simulate Alt+Tab focus loss live!
         tokio::time::sleep(Duration::from_millis(35)).await;
         gate.set_foreground_ok(false);
@@ -625,7 +769,7 @@ mod tests {
         // 40 chars -> ~125ms on worker
         let line = "/wb9 q 1 demo:bag.free ~ #1234567890abcd".to_string();
         worker
-            .enqueue_lines(1, JobKind::Query, vec![line])
+            .enqueue_lines(1, JobKind::Query, vec![line], true)
             .expect("enqueue slow line");
         worker
             .enqueue_key(

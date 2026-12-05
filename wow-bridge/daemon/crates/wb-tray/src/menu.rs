@@ -11,6 +11,7 @@ pub struct TrayMenuView {
     pub last_error: Option<String>,
     pub pause_label: &'static str,
     pub interactive: bool,
+    pub focus_on_command: bool,
 }
 
 pub fn format_tray_summary(snapshot: &TraySnapshot) -> TrayMenuView {
@@ -63,6 +64,7 @@ pub fn format_tray_summary(snapshot: &TraySnapshot) -> TrayMenuView {
         } else {
             "Pause Capture"
         },
+        focus_on_command: snapshot.focus_on_command,
         interactive: snapshot.uplink_mode == UplinkMode::Interactive,
     }
 }

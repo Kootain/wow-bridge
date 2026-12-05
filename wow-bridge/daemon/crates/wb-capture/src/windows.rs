@@ -157,6 +157,55 @@ fn find_window_by_title(title_substr: &str) -> Option<(HWND, String)> {
     search.found
 }
 
+// Window titles alone can also match a browser tab or a guide.
+fn is_wow_process(hwnd: HWND) -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let mut pid = 0;
+    let mut path = vec![0u16; 32768];
+    let mut len = path.len() as u32;
+    unsafe {
+        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 {
+            return false;
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let result = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(handle);
+        if result.is_err() {
+            return false;
+        }
+    }
+    let path = OsString::from_wide(&path[..len as usize]);
+    std::path::Path::new(&path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            [
+                "wow.exe",
+                "wow-64.exe",
+                "wowclassic.exe",
+                "wowt.exe",
+                "wowclassict.exe",
+                "wowb.exe",
+            ]
+            .iter()
+            .any(|game| name.eq_ignore_ascii_case(game))
+        })
+}
+
 fn query_hwnd_geometry(hwnd: HWND, title: String) -> Option<TrackedWindow> {
     unsafe {
         if !IsWindow(hwnd).as_bool() {
@@ -810,6 +859,24 @@ impl CaptureBackend for WindowsCapture {
             }
         }
         self.grab_via_gdi(region)
+    }
+
+    fn request_foreground(&mut self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+        };
+        let Some(window) = self.resolve_window() else {
+            return false;
+        };
+        if !is_wow_process(window.hwnd) {
+            return false;
+        }
+        unsafe {
+            if window.is_minimized {
+                let _ = ShowWindowAsync(window.hwnd, SW_RESTORE);
+            }
+            GetForegroundWindow() == window.hwnd || SetForegroundWindow(window.hwnd).as_bool()
+        }
     }
 
     fn window_info(&mut self) -> WbResult<Option<WindowInfo>> {

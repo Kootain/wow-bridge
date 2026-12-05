@@ -90,12 +90,15 @@ pub async fn run_daemon_with_extension(
         !is_synthetic,
     );
 
+    live_gate.set_focus_on_command(config.focus_on_command);
+
     let (mut capture, injector): (Box<dyn CaptureBackend>, Box<dyn UplinkInjector>) = if is_synthetic
     {
         create_synthetic_pair(config.synthetic_drop_chunk)
     } else {
         let cap_cfg = CaptureConfig {
             kind: config.capture_kind,
+            target_fps: config.target_fps as f32,
             window_title: config.window_title.clone(),
             ..CaptureConfig::default()
         };
@@ -373,8 +376,12 @@ pub async fn run_daemon_with_extension(
                                     }
                                 }
                             }
+                            TrayCommand::SetFocusOnCommand(enabled) => {
+                                live_gate.set_focus_on_command(enabled);
+                                status_dirty = true;
+                            }
                             TrayCommand::SyncManifest => {
-                                let _ = arbiter.request_sync_manifest();
+                                let _ = arbiter.request_sync_manifest(true);
                             }
                             TrayCommand::OpenLogs => {
                                 info!(dir = %log_dir.display(), "opening logs directory");
@@ -417,6 +424,7 @@ pub async fn run_daemon_with_extension(
                 }
 
                 // 3. Run optical capture & decode tick (NEVER blocked by uplink sleeps!).
+                live_gate.service_focus_request(|| capture.request_foreground());
                 optical.set_emit_aux_roi(hub.has_aux_roi_subscribers());
                 let tick_out = optical.tick(capture.as_mut());
                 let tel = optical.telemetry();
@@ -427,7 +435,7 @@ pub async fn run_daemon_with_extension(
                     hub.clear_state_frame();
                     hub.set_glyph_snapshot(None);
                     if tick_out.manifest_updated.is_none() {
-                        let _ = arbiter.request_sync_manifest();
+                        let _ = arbiter.request_sync_manifest(false);
                     }
                     if let Some(extension) = ext.as_deref_mut() {
                         let mut ctx = ExtensionContext {
@@ -657,6 +665,7 @@ pub async fn run_daemon_with_extension(
                         lock_state: tel.lock_state,
                         uplink_mode,
                         foreground_ok: tel.foreground_ok,
+                        focus_on_command: live_gate.focus_on_command(),
                         fps: tel.fps,
                         crc_pass_rate: tel.crc_pass_rate,
                         kbps: tel.kbps,
@@ -686,6 +695,7 @@ pub async fn run_daemon_with_extension(
                         lock_state: tel.lock_state,
                         uplink_mode,
                         foreground_ok: tel.foreground_ok,
+                        focus_on_command: live_gate.focus_on_command(),
                         fps: tel.fps,
                         crc_pass_rate: tel.crc_pass_rate,
                         kbps: tel.kbps,
@@ -907,7 +917,7 @@ fn apply_control_action(
             info!("uplink mode set to Interactive via IPC control");
         }
         ControlAction::SyncManifest => {
-            let _ = arbiter.request_sync_manifest();
+            let _ = arbiter.request_sync_manifest(true);
         }
     }
 }

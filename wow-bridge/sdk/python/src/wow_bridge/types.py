@@ -342,6 +342,7 @@ class DaemonStatus:
     active_lanes: list[dict[str, Any]] = field(default_factory=list)
     last_error: str | None = None
     metrics: ChannelMetrics = field(default_factory=ChannelMetrics)
+    focus_on_command: bool = False
 
     @classmethod
     def from_wire(cls, d: dict[str, Any]) -> DaemonStatus:
@@ -349,6 +350,7 @@ class DaemonStatus:
             lock_state=str(d.get("lock_state", "idle")),
             uplink_mode=str(d.get("uplink_mode", "readonly")),
             foreground_ok=bool(d.get("foreground_ok", False)),
+            focus_on_command=bool(d.get("focus_on_command", False)),
             fps=float(d.get("fps", 0.0)),
             crc_pass_rate=float(d.get("crc_pass_rate", 1.0)),
             kbps=float(d.get("kbps", 0.0)),

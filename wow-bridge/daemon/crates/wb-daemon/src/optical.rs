@@ -233,10 +233,24 @@ impl OpticalEngine {
         self.paused
     }
 
-    pub fn force_relocate(&mut self) {
+    fn clear_beacon_lock(&mut self) {
         self.locked_beacon = None;
         self.last_beacon = None;
         self.consecutive_misses = 0;
+    }
+
+    fn record_locked_miss(&mut self) {
+        self.frames_dropped += 1;
+        self.consecutive_misses += 1;
+        if self.consecutive_misses >= MAX_CONSECUTIVE_MISSES {
+            warn!(misses = self.consecutive_misses, "lost Control Beacon lock; returning to Searching");
+            self.clear_beacon_lock();
+            self.lock_state = LockState::Searching;
+        }
+    }
+
+    pub fn force_relocate(&mut self) {
+        self.clear_beacon_lock();
         if !self.paused {
             self.lock_state = LockState::Searching;
         }
@@ -337,7 +351,12 @@ impl OpticalEngine {
         }
 
         // 1. Poll target window presence / foreground state / geometry.
-        match backend.window_info() {
+        let target = if self.locked_beacon.is_some() {
+            backend.window_info()
+        } else {
+            backend.next_search_target()
+        };
+        match target {
             Ok(Some(info)) => {
                 self.foreground_ok = info.is_foreground;
                 self.client_rect = Some(info.client_rect);
@@ -345,8 +364,7 @@ impl OpticalEngine {
             Ok(None) => {
                 self.foreground_ok = false;
                 self.client_rect = None;
-                self.locked_beacon = None;
-                self.last_beacon = None;
+                self.clear_beacon_lock();
                 self.lock_state = LockState::Idle;
                 self.last_error = None;
                 self.roll_metrics(false);
@@ -354,12 +372,20 @@ impl OpticalEngine {
             }
             Err(WbError::PermissionDenied(msg)) => {
                 self.foreground_ok = false;
+                self.client_rect = None;
+                self.clear_beacon_lock();
                 self.lock_state = LockState::Error;
                 self.last_error = Some(format!("permission denied: {msg}"));
                 return out;
             }
             Err(e) => {
-                debug!(error = %e, "window_info transient error");
+                self.foreground_ok = false;
+                self.client_rect = None;
+                self.clear_beacon_lock();
+                self.lock_state = LockState::Searching;
+                self.last_error = Some(e.to_string());
+                self.roll_metrics(false);
+                return out;
             }
         }
 
@@ -396,7 +422,7 @@ impl OpticalEngine {
                                 self.compute_roi_for_beacon(backend, lock, Some(&beacon));
                             if expanded_roi != roi {
                                 let t_regrab = Instant::now();
-                                if let Ok(img2) = backend.grab(expanded_roi) {
+                                if let Ok(img2) = backend.regrab(expanded_roi) {
                                     self.capture_us_win
                                         .push(t_regrab.elapsed().as_secs_f32() * 1_000_000.0);
                                     let origin2 =
@@ -440,33 +466,26 @@ impl OpticalEngine {
                         self.pipeline_ms_win
                             .push(tick_start.elapsed().as_secs_f32() * 1000.0);
                     } else {
-                        self.consecutive_misses += 1;
                         self.window_crc_fail += 1;
-                        self.frames_dropped += 1;
-                        if self.consecutive_misses >= MAX_CONSECUTIVE_MISSES {
-                            warn!(
-                                misses = self.consecutive_misses,
-                                "lost Control Beacon lock; returning to Searching"
-                            );
-                            self.locked_beacon = None;
-                            self.last_beacon = None;
-                            self.lock_state = LockState::Searching;
-                        }
+                        self.record_locked_miss();
                     }
                     self.roll_metrics(true);
                 }
+                Err(WbError::CapturePending) => self.roll_metrics(false),
                 Err(WbError::PermissionDenied(msg)) => {
+                    self.clear_beacon_lock();
                     self.lock_state = LockState::Error;
                     self.last_error = Some(format!("permission denied: {msg}"));
                 }
                 Err(WbError::CaptureOutOfBounds(_)) => {
-                    self.locked_beacon = None;
+                    self.clear_beacon_lock();
                     self.lock_state = LockState::Searching;
                 }
                 Err(e) => {
-                    self.frames_dropped += 1;
+                    self.record_locked_miss();
                     self.last_error = Some(e.to_string());
                     debug!(error = %e, "transient locked ROI capture failure");
+                    self.roll_metrics(false);
                 }
             }
         } else {
@@ -506,6 +525,7 @@ impl OpticalEngine {
                     }
                     self.roll_metrics(true);
                 }
+                Err(WbError::CapturePending) => self.roll_metrics(false),
                 Err(WbError::PermissionDenied(msg)) => {
                     self.lock_state = LockState::Error;
                     self.last_error = Some(format!("permission denied: {msg}"));
@@ -885,12 +905,126 @@ mod tests {
     use wb_capture::{OpticalDistortion, SyntheticCapture};
     use wb_proto::frame::{encode_data_frame, WirePacket};
     use wb_proto::optical::{render_beacon_image, render_lane_image};
+    use wb_types::capture::WindowInfo;
     use wb_types::proto::{ControlFlags, Priority, QuantLevels};
+    use wb_types::WbResult;
+
+    struct TwoDisplays {
+        screens: [SyntheticCapture; 2],
+        selected: usize,
+        search_count: usize,
+        fail_roi: bool,
+    }
+
+    impl CaptureBackend for TwoDisplays {
+        fn backend_name(&self) -> &'static str { "two test displays" }
+
+        fn next_search_target(&mut self) -> WbResult<Option<WindowInfo>> {
+            self.selected = self.search_count % self.screens.len();
+            self.search_count += 1;
+            self.window_info()
+        }
+
+        fn window_info(&mut self) -> WbResult<Option<WindowInfo>> {
+            self.screens[self.selected].window_info()
+        }
+
+        fn screen_size(&mut self) -> WbResult<(u32, u32)> {
+            self.screens[self.selected].screen_size()
+        }
+
+        fn grab(&mut self, region: Option<Region>) -> WbResult<RgbImage> {
+            if self.fail_roi && region.is_some() {
+                return Err(WbError::CaptureTransient("capture temporarily unavailable".into()));
+            }
+            self.screens[self.selected].grab(region)
+        }
+    }
+
+    #[test]
+    fn display_switch_relocks_without_restarting_the_engine() {
+        let beacon = ControlBeacon {
+            proto_ver: 1,
+            epoch_id: 8,
+            layout_gen: 1,
+            ctrl_seq: 1,
+            flags: ControlFlags { uplink_ready: true, ..Default::default() },
+            lanes: Vec::new(),
+        };
+        let mut cap = TwoDisplays {
+            screens: [SyntheticCapture::new(320, 200), SyntheticCapture::new(640, 360)],
+            selected: 0,
+            search_count: 0,
+            fail_roi: false,
+        };
+        let mut engine = OpticalEngine::new();
+        cap.screens[0].push_composited(&[(4, 4, &render_beacon_image(&beacon, 2))], Default::default());
+        engine.tick(&mut cap);
+        assert_eq!(engine.lock_state, LockState::Locked);
+
+        // The old display stays online but the beacon moves to a different pixel grid.
+        cap.screens[0].push_composited(&[], Default::default());
+        cap.screens[1].push_composited(&[(180, 120, &render_beacon_image(&beacon, 4))], Default::default());
+        for _ in 0..MAX_CONSECUTIVE_MISSES {
+            engine.tick(&mut cap);
+        }
+        assert_eq!(engine.lock_state, LockState::Searching);
+        assert!(!engine.telemetry().uplink_ready);
+        engine.tick(&mut cap);
+        assert_eq!(engine.lock_state, LockState::Locked);
+        let lock = engine.locked_beacon.unwrap();
+        assert_eq!((lock.x, lock.y, lock.cell_px), (180, 120, 4));
+        engine.tick(&mut cap);
+        assert_eq!(cap.search_count, 2, "stay on the locked screen for ROI reads");
+
+        // Repeated capture errors must also let discovery run, even without a blank frame.
+        cap.fail_roi = true;
+        for _ in 0..MAX_CONSECUTIVE_MISSES {
+            engine.tick(&mut cap);
+        }
+        assert_eq!(engine.lock_state, LockState::Searching);
+        cap.fail_roi = false;
+        engine.tick(&mut cap); // the first screen is blank
+        assert_eq!(engine.lock_state, LockState::Searching);
+        engine.tick(&mut cap);
+        assert_eq!(engine.lock_state, LockState::Locked);
+
+        cap.screens[0].set_window_present(false);
+        cap.screens[1].set_window_present(false);
+        engine.tick(&mut cap);
+        assert_eq!(engine.lock_state, LockState::Idle);
+        engine.tick(&mut cap);
+        cap.screens[1].set_window_present(true);
+        engine.tick(&mut cap);
+        assert_eq!(engine.lock_state, LockState::Locked);
+        assert!(engine.telemetry().last_error.is_none());
+    }
+
+    // A stream delivers a new sample only once. ROI expansion must reuse it.
+    struct StreamingCapture {
+        image: SyntheticCapture,
+        fresh: bool,
+    }
+
+    impl CaptureBackend for StreamingCapture {
+        fn backend_name(&self) -> &'static str { "test window stream" }
+        fn window_info(&mut self) -> WbResult<Option<WindowInfo>> { self.image.window_info() }
+        fn screen_size(&mut self) -> WbResult<(u32, u32)> { self.image.screen_size() }
+        fn grab(&mut self, region: Option<Region>) -> WbResult<RgbImage> {
+            if !std::mem::take(&mut self.fresh) {
+                return Err(WbError::CapturePending);
+            }
+            self.image.grab(region)
+        }
+        fn regrab(&mut self, region: Option<Region>) -> WbResult<RgbImage> {
+            self.image.grab(region)
+        }
+    }
 
     #[test]
     fn dynamic_data_lane_expansion_decodes_on_same_tick() {
         let mut engine = OpticalEngine::new();
-        let mut cap = SyntheticCapture::new(640, 360);
+        let mut cap = StreamingCapture { image: SyntheticCapture::new(640, 360), fresh: true };
 
         // Tick 1: Beacon only (DATA lane is OFF) -> engine locks and computes tight beacon-only ROI.
         let beacon_idle = ControlBeacon {
@@ -905,11 +1039,19 @@ mod tests {
             lanes: Vec::new(),
         };
         let b1 = render_beacon_image(&beacon_idle, 4);
-        cap.push_composited(&[(4, 4, &b1)], OpticalDistortion::default());
+        cap.image.push_composited(&[(4, 4, &b1)], OpticalDistortion::default());
 
         let out1 = engine.tick(&mut cap);
         assert_eq!(engine.lock_state, LockState::Locked);
         assert!(out1.completed.is_empty());
+
+        // Background FPS can be much lower than the polling rate.
+        for _ in 0..=MAX_CONSECUTIVE_MISSES {
+            assert!(engine.tick(&mut cap).completed.is_empty());
+        }
+        assert_eq!(engine.lock_state, LockState::Locked);
+        assert_eq!(engine.telemetry().frames_dropped, 0);
+        cap.fresh = true;
 
         // Tick 2: DATA lane dynamically appears at M (40x10 @ 4px = 160x40px, right of beacon).
         let data_lane = LaneDescriptor {
@@ -951,7 +1093,7 @@ mod tests {
         let data_raw = encode_data_frame(2, 1, &[pkt]);
         let b2 = render_beacon_image(&beacon_active, 4);
         let d2 = render_lane_image(&data_lane, &data_raw);
-        cap.push_composited(&[(4, 4, &b2), (88, 4, &d2)], OpticalDistortion::default());
+        cap.image.push_composited(&[(4, 4, &b2), (88, 4, &d2)], OpticalDistortion::default());
 
         // Engine must re-grab the expanded ROI on THIS EXACT TICK and decode the packet immediately.
         let out2 = engine.tick(&mut cap);

@@ -239,6 +239,8 @@ pub struct DaemonStatusPayload {
     pub lock_state: LockState,
     pub uplink_mode: UplinkMode,
     pub foreground_ok: bool,
+    #[serde(default)]
+    pub focus_on_command: bool,
     pub fps: f32,
     pub crc_pass_rate: f32,
     pub kbps: f32,
@@ -256,6 +258,7 @@ impl Default for DaemonStatusPayload {
             lock_state: LockState::Idle,
             uplink_mode: UplinkMode::ReadOnly,
             foreground_ok: false,
+            focus_on_command: false,
             fps: 0.0,
             crc_pass_rate: 1.0,
             kbps: 0.0,

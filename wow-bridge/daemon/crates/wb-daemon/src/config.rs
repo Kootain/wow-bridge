@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use wb_input::InputMethod;
-use wb_types::capture::CaptureBackendKind;
+use wb_types::capture::{CaptureBackendKind, DEFAULT_WINDOW_TITLE};
 use wb_types::input::UplinkMode;
 use wb_types::ipc::DEFAULT_IPC_PORT;
 
@@ -14,6 +14,7 @@ pub struct DaemonConfig {
     pub discovery_path: Option<PathBuf>,
     pub uplink_mode: UplinkMode,
     pub input_method: InputMethod,
+    pub focus_on_command: bool,
     pub no_tray: bool,
     pub no_lock: bool,
     pub target_fps: u32,
@@ -26,7 +27,7 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             capture_kind: CaptureBackendKind::Auto,
-            window_title: "World of Warcraft|魔兽世界".to_string(),
+            window_title: DEFAULT_WINDOW_TITLE.to_string(),
             ipc_port: DEFAULT_IPC_PORT,
             discovery_path: None,
             // Safety default: NEVER inject keyboard/mouse unless explicitly opted in.
@@ -38,6 +39,7 @@ impl Default for DaemonConfig {
             } else {
                 InputMethod::Clipboard
             },
+            focus_on_command: false,
             no_tray: false,
             no_lock: false,
             target_fps: 60,
@@ -65,6 +67,7 @@ OPTIONS:
     --port <PORT>                      Preferred localhost IPC port (default: 19730)
     --discovery-file <PATH>            Override daemon.json discovery file path
     --interactive                      Start in Interactive uplink mode (default: ReadOnly)
+    --focus-on-command                 Bring WoW forward before sending game commands (default: off)
     --readonly                         Start in ReadOnly mode (default)
     --input-method <unicode|clipboard> Uplink text injection method (default: unicode on Windows, clipboard on macOS)
     --no-tray                          Disable system tray / menu bar UI (headless mode)
@@ -124,6 +127,7 @@ where
                 cfg.discovery_path = Some(PathBuf::from(v));
             }
             "--interactive" => cfg.uplink_mode = UplinkMode::Interactive,
+            "--focus-on-command" => cfg.focus_on_command = true,
             "--readonly" => cfg.uplink_mode = UplinkMode::ReadOnly,
             "--input-method" => {
                 let v = iter.next().ok_or_else(|| {

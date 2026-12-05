@@ -16,6 +16,7 @@ use crate::{render_icon, ICON_SIZE};
 
 const ACTION_PREFIX: &str = "wb-tray.";
 const INTERACTIVE: &str = "wb-tray.interactive";
+const FOCUS: &str = "wb-tray.focus-on-command";
 const PAUSE: &str = "wb-tray.pause";
 const RELOCATE: &str = "wb-tray.relocate";
 const SYNC: &str = "wb-tray.sync";
@@ -201,6 +202,7 @@ struct TrayUi {
     last_error: MenuItem,
     pause: MenuItem,
     interactive: CheckMenuItem,
+    focus: CheckMenuItem,
     current: TrayPresentation,
 }
 
@@ -220,12 +222,20 @@ impl TrayUi {
             view.interactive,
             None,
         );
+        let focus = CheckMenuItem::with_id(
+            FOCUS,
+            "Focus WoW on Incoming Commands",
+            true,
+            view.focus_on_command,
+            None,
+        );
         menu.append_items(&[
             &status,
             &lanes,
             &clients,
             &PredefinedMenuItem::separator(),
             &interactive,
+            &focus,
             &pause,
             &MenuItem::with_id(RELOCATE, "Force Relocate Matrix", true, None),
             &MenuItem::with_id(SYNC, "Sync Addon Manifest", true, None),
@@ -255,6 +265,7 @@ impl TrayUi {
             last_error,
             pause,
             interactive,
+            focus,
             current,
         })
     }
@@ -293,6 +304,9 @@ impl TrayUi {
         if current.interactive != view.interactive {
             self.interactive.set_checked(view.interactive);
         }
+        if current.focus_on_command != view.focus_on_command {
+            self.focus.set_checked(view.focus_on_command);
+        }
         self.current = next;
         Ok(())
     }
@@ -304,17 +318,22 @@ impl TrayUi {
             // tied to the daemon's last confirmed mode until its next snapshot.
             self.interactive.set_checked(interactive);
         }
-        menu_command(id, interactive)
+        let focus = self.current.menu.focus_on_command;
+        if id == FOCUS {
+            self.focus.set_checked(focus);
+        }
+        menu_command(id, interactive, focus)
     }
 }
 
-fn menu_command(id: &str, interactive: bool) -> Option<TrayCommand> {
+fn menu_command(id: &str, interactive: bool, focus: bool) -> Option<TrayCommand> {
     Some(match id {
         INTERACTIVE => TrayCommand::SetUplinkMode(if interactive {
             UplinkMode::ReadOnly
         } else {
             UplinkMode::Interactive
         }),
+        FOCUS => TrayCommand::SetFocusOnCommand(!focus),
         PAUSE => TrayCommand::TogglePause,
         RELOCATE => TrayCommand::ForceRelocate,
         SYNC => TrayCommand::SyncManifest,
@@ -355,18 +374,23 @@ mod tests {
                 INTERACTIVE,
                 TrayCommand::SetUplinkMode(UplinkMode::Interactive),
             ),
+            (FOCUS, TrayCommand::SetFocusOnCommand(true)),
             (PAUSE, TrayCommand::TogglePause),
             (RELOCATE, TrayCommand::ForceRelocate),
             (SYNC, TrayCommand::SyncManifest),
             (OPEN_LOGS, TrayCommand::OpenLogs),
             (QUIT, TrayCommand::Quit),
         ] {
-            assert_eq!(menu_command(id, false), Some(command));
+            assert_eq!(menu_command(id, false, false), Some(command));
         }
         assert_eq!(
-            menu_command(INTERACTIVE, true),
+            menu_command(INTERACTIVE, true, false),
             Some(TrayCommand::SetUplinkMode(UplinkMode::ReadOnly))
         );
-        assert_eq!(menu_command("other.menu", false), None);
+        assert_eq!(
+            menu_command(FOCUS, true, true),
+            Some(TrayCommand::SetFocusOnCommand(false))
+        );
+        assert_eq!(menu_command("other.menu", false, false), None);
     }
 }

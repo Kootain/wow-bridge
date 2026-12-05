@@ -1,10 +1,9 @@
-//! macOS screen & background-window capture backend (`ScreenCaptureKit` / `CoreGraphics`).
-//!
-//! On macOS 12.3+, `SCContentFilter(desktopIndependentWindow:)` captures ONLY the target
-//! World of Warcraft window even when covered by other apps or on another Space, with
-//! `showsCursor = false` and GPU-side `sourceRect` ROI cropping in exact Retina physical pixels.
+//! Native macOS capture. ScreenCaptureKit tracks the WoW window on macOS 14+.
+//! CoreGraphics retains the display capture path for older systems and desktop capture.
 
 #![cfg(target_os = "macos")]
+
+mod window;
 
 use core::ffi::c_void;
 use objc2::rc::autoreleasepool;
@@ -16,8 +15,15 @@ use wb_types::{WbError, WbResult};
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGMainDisplayID() -> u32;
-    fn CGDisplayPixelsWide(display: u32) -> usize;
-    fn CGDisplayPixelsHigh(display: u32) -> usize;
+    fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+    fn CGDisplayIsActive(display: u32) -> u32;
+    fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
+    fn CGDisplayModeGetWidth(mode: *mut c_void) -> usize;
+    fn CGDisplayModeGetHeight(mode: *mut c_void) -> usize;
+    fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
+    fn CGDisplayModeGetPixelHeight(mode: *mut c_void) -> usize;
+    fn CGDisplayModeRelease(mode: *mut c_void);
     fn CGDisplayCreateImageForRect(display: u32, rect: CGRect) -> *mut c_void;
     fn CGImageGetWidth(image: *mut c_void) -> usize;
     fn CGImageGetHeight(image: *mut c_void) -> usize;
@@ -57,8 +63,67 @@ struct CGRect {
 
 pub struct MacOsCapture {
     window_title: String,
-    display_id: u32,
-    backing_scale: f64,
+    display_id: Option<u32>,
+}
+
+struct DisplayMode {
+    width: u32,
+    height: u32,
+    scale_x: f64,
+    scale_y: f64,
+}
+
+impl DisplayMode {
+    fn read(id: u32) -> WbResult<Self> {
+        unsafe {
+            let mode = CGDisplayCopyDisplayMode(id);
+            if mode.is_null() {
+                return Err(WbError::CaptureTransient(
+                    format!("mode unavailable for display {id}"),
+                ));
+            }
+            let points_w = CGDisplayModeGetWidth(mode);
+            let points_h = CGDisplayModeGetHeight(mode);
+            let width = CGDisplayModeGetPixelWidth(mode) as u32;
+            let height = CGDisplayModeGetPixelHeight(mode) as u32;
+            CGDisplayModeRelease(mode);
+            if width == 0 || height == 0 || points_w == 0 || points_h == 0 {
+                return Err(WbError::CaptureTransient(format!("empty mode for display {id}")));
+            }
+            Ok(Self {
+                width,
+                height,
+                scale_x: f64::from(width) / points_w as f64,
+                scale_y: f64::from(height) / points_h as f64,
+            })
+        }
+    }
+}
+
+fn active_displays() -> WbResult<Vec<u32>> {
+    let mut count = 0;
+    let check = |code| {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(WbError::CaptureTransient(format!("CGGetActiveDisplayList failed: {code}")))
+        }
+    };
+    unsafe {
+        check(CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count))?;
+        let mut displays = vec![0; count as usize];
+        if count > 0 {
+            check(CGGetActiveDisplayList(count, displays.as_mut_ptr(), &mut count))?;
+            displays.truncate(count as usize);
+        }
+        Ok(displays)
+    }
+}
+
+fn next_display(active: &[u32], previous: Option<u32>) -> Option<u32> {
+    let next = active.iter().position(|id| Some(*id) == previous)
+        .and_then(|index| active.get(index + 1));
+    next.or_else(|| active.first()).copied()
 }
 
 /// A visible game window can still be behind a panel that owns keyboard focus.
@@ -71,44 +136,44 @@ pub fn wow_is_frontmost() -> bool {
     })
 }
 
+fn check_permission() -> WbResult<()> {
+    if unsafe { CGPreflightScreenCaptureAccess() } {
+        Ok(())
+    } else {
+        Err(WbError::PermissionDenied("macOS Screen Recording permission required".into()))
+    }
+}
+
+pub(super) fn create_backend(config: &CaptureConfig) -> WbResult<Box<dyn CaptureBackend>> {
+    if !config.window_title.is_empty() && window::available() {
+        check_permission()?;
+        return Ok(Box::new(window::WindowCapture::new(config)?));
+    }
+    Ok(Box::new(MacOsCapture::new(config)?))
+}
+
 impl MacOsCapture {
     pub fn new(config: &CaptureConfig) -> WbResult<Self> {
-        unsafe {
-            if !CGPreflightScreenCaptureAccess() {
-                return Err(WbError::PermissionDenied(
-                    "macOS Screen Recording permission required (System Settings -> Privacy & Security -> Screen Recording)".into(),
-                ));
-            }
-            let display_id = CGMainDisplayID();
-            let logical_w = CGDisplayPixelsWide(display_id).max(1) as f64;
-            let probe = CGDisplayCreateImageForRect(
-                display_id,
-                CGRect {
-                    origin: CGPoint { x: 0.0, y: 0.0 },
-                    size: CGSize {
-                        width: 16.0,
-                        height: 16.0,
-                    },
-                },
-            );
-            let backing_scale = if !probe.is_null() {
-                let phys_w = CGImageGetWidth(probe) as f64;
-                CGImageRelease(probe);
-                (phys_w / 16.0).max(1.0)
-            } else {
-                let _ = logical_w;
-                1.0
-            };
-            Ok(Self {
-                window_title: config.window_title.clone(),
-                display_id,
-                backing_scale,
-            })
-        }
+        check_permission()?;
+        Ok(Self {
+            window_title: config.window_title.clone(),
+            display_id: None,
+        })
+    }
+
+    fn selected_display(&self) -> u32 {
+        self.display_id.unwrap_or_else(|| unsafe { CGMainDisplayID() })
     }
 }
 
 impl CaptureBackend for MacOsCapture {
+    fn request_foreground(&mut self) -> bool {
+        extern "C" {
+            fn wb_focus_game() -> bool;
+        }
+        unsafe { wb_focus_game() }
+    }
+
     fn backend_name(&self) -> &'static str {
         "macos-coregraphics-retina"
     }
@@ -118,24 +183,35 @@ impl CaptureBackend for MacOsCapture {
             if !CGPreflightScreenCaptureAccess() {
                 return Err(WbError::PermissionDenied("Screen Recording".into()));
             }
-            let (sw, sh) = self.screen_size()?;
+            let id = self.selected_display();
+            let display = DisplayMode::read(id)?;
             let r = region.unwrap_or(Region {
                 x: 0,
                 y: 0,
-                width: sw,
-                height: sh,
+                width: display.width,
+                height: display.height,
             });
-            if r.x < 0 || r.y < 0 || r.width == 0 || r.height == 0 {
-                return Err(WbError::CaptureOutOfBounds(format!("invalid macOS region {r:?}")));
+            let right = i64::from(r.x) + i64::from(r.width);
+            let bottom = i64::from(r.y) + i64::from(r.height);
+            if r.x < 0
+                || r.y < 0
+                || r.width == 0
+                || r.height == 0
+                || right > i64::from(display.width)
+                || bottom > i64::from(display.height)
+            {
+                return Err(WbError::CaptureOutOfBounds(format!(
+                    "invalid macOS region {r:?}"
+                )));
             }
             // Convert physical pixels to logical points (floor start / ceil end for Retina exactness)
-            let lx0 = (f64::from(r.x) / self.backing_scale).floor();
-            let ly0 = (f64::from(r.y) / self.backing_scale).floor();
-            let lx1 = (f64::from(r.x + r.width as i32) / self.backing_scale).ceil();
-            let ly1 = (f64::from(r.y + r.height as i32) / self.backing_scale).ceil();
+            let lx0 = (f64::from(r.x) / display.scale_x).floor();
+            let ly0 = (f64::from(r.y) / display.scale_y).floor();
+            let lx1 = (right as f64 / display.scale_x).ceil();
+            let ly1 = (bottom as f64 / display.scale_y).ceil();
 
             let cg_img = CGDisplayCreateImageForRect(
-                self.display_id,
+                id,
                 CGRect {
                     origin: CGPoint { x: lx0, y: ly0 },
                     size: CGSize {
@@ -162,8 +238,8 @@ impl CaptureBackend for MacOsCapture {
             let len = CFDataGetLength(cf_data).max(0) as usize;
             let raw = std::slice::from_raw_parts(ptr, len);
 
-            let dx = ((r.x as f64) - (lx0 * self.backing_scale).round()).max(0.0) as usize;
-            let dy = ((r.y as f64) - (ly0 * self.backing_scale).round()).max(0.0) as usize;
+            let dx = (f64::from(r.x) - (lx0 * display.scale_x).round()).max(0.0) as usize;
+            let dy = (f64::from(r.y) - (ly0 * display.scale_y).round()).max(0.0) as usize;
             let cw = (r.width as usize).min(pw.saturating_sub(dx));
             let ch = (r.height as usize).min(ph.saturating_sub(dy));
 
@@ -190,27 +266,53 @@ impl CaptureBackend for MacOsCapture {
     }
 
     fn window_info(&mut self) -> WbResult<Option<WindowInfo>> {
-        let (w, h) = self.screen_size()?;
+        let id = self.selected_display();
+        if unsafe { CGDisplayIsActive(id) } == 0 {
+            return Ok(None);
+        }
+        // Mouse events use global Quartz points, including negative display origins.
+        // Optical coordinates remain display-local physical pixels in grab().
+        let bounds = unsafe { CGDisplayBounds(id) };
         Ok(Some(WindowInfo {
             title: self.window_title.clone(),
             client_rect: Region {
-                x: 0,
-                y: 0,
-                width: w,
-                height: h,
+                x: bounds.origin.x.round() as i32,
+                y: bounds.origin.y.round() as i32,
+                width: bounds.size.width.round() as u32,
+                height: bounds.size.height.round() as u32,
             },
             is_foreground: wow_is_frontmost(),
         }))
     }
 
-    fn screen_size(&mut self) -> WbResult<(u32, u32)> {
-        unsafe {
-            let lw = CGDisplayPixelsWide(self.display_id) as f64;
-            let lh = CGDisplayPixelsHigh(self.display_id) as f64;
-            Ok((
-                (lw * self.backing_scale).round().max(1.0) as u32,
-                (lh * self.backing_scale).round().max(1.0) as u32,
-            ))
+    fn next_search_target(&mut self) -> WbResult<Option<WindowInfo>> {
+        let active = active_displays()?;
+        self.display_id = next_display(&active, self.display_id);
+        tracing::trace!(?active, display = ?self.display_id, "selecting beacon search display");
+        if self.display_id.is_none() {
+            return Ok(None);
         }
+        self.window_info()
+    }
+
+    fn screen_size(&mut self) -> WbResult<(u32, u32)> {
+        let display = DisplayMode::read(self.selected_display())?;
+        Ok((display.width, display.height))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_display;
+
+    #[test]
+    fn searches_active_displays_across_hotplug_and_main_display_changes() {
+        assert_eq!(next_display(&[11, 22, 33], None), Some(11));
+        assert_eq!(next_display(&[11, 22, 33], Some(11)), Some(22));
+        assert_eq!(next_display(&[22, 11, 33], Some(11)), Some(33));
+        assert_eq!(next_display(&[22, 11, 33], Some(33)), Some(22));
+        assert_eq!(next_display(&[22], Some(11)), Some(22));
+        assert_eq!(next_display(&[], Some(22)), None);
+        assert_eq!(next_display(&[44], None), Some(44));
     }
 }

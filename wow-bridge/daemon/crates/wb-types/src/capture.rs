@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::WbResult;
 
+/// Default daemon window-title alternatives. macOS can also identify the game by bundle ID.
+pub const DEFAULT_WINDOW_TITLE: &str = "World of Warcraft|魔兽世界";
+
 /// Physical screen-space rectangle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Region {
@@ -123,7 +126,7 @@ impl Default for CaptureConfig {
         Self {
             kind: CaptureBackendKind::Auto,
             monitor_index: 0,
-            window_title: "World of Warcraft".to_string(),
+            window_title: DEFAULT_WINDOW_TITLE.to_string(),
             target_fps: 60.0,
         }
     }
@@ -136,8 +139,25 @@ pub trait CaptureBackend: Send {
     /// Capture either the full target monitor (`region = None`) or a physical pixel sub-ROI.
     fn grab(&mut self, region: Option<Region>) -> WbResult<RgbImage>;
 
+    /// Expand the ROI during the current tick. Streaming backends can reuse the same frame.
+    fn regrab(&mut self, region: Option<Region>) -> WbResult<RgbImage> {
+        self.grab(region)
+    }
+
+    /// Ask the OS to activate the tracked game window. A successful request is
+    /// asynchronous; callers must still verify foreground before sending input.
+    fn request_foreground(&mut self) -> bool {
+        false
+    }
+
     /// Query the target game window geometry and foreground status if present.
     fn window_info(&mut self) -> WbResult<Option<WindowInfo>>;
+
+    /// Select one candidate for beacon discovery. Its coordinate space stays selected
+    /// for subsequent grabs until the next search attempt.
+    fn next_search_target(&mut self) -> WbResult<Option<WindowInfo>> {
+        self.window_info()
+    }
 
     /// Physical pixel dimensions of the capture monitor/canvas.
     fn screen_size(&mut self) -> WbResult<(u32, u32)>;

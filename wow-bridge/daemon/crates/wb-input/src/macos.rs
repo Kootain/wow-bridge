@@ -88,6 +88,8 @@ extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    fn CGEventCreate(source: *const c_void) -> *mut c_void;
+    fn CGEventGetLocation(event: *const c_void) -> CGPoint;
     fn CGEventCreateKeyboardEvent(
         source: *const c_void,
         virtual_key: u16,
@@ -422,16 +424,33 @@ fn query_frontmost_window_rect() -> WbResult<Region> {
     ))
 }
 
+#[derive(Clone, Copy)]
+enum LeftButton {
+    Idle,
+    Positioned(CGPoint),
+    Pressed(CGPoint),
+}
+
+impl LeftButton {
+    fn release(&mut self, post_up: impl FnOnce(CGPoint) -> WbResult<()>) -> WbResult<()> {
+        if let Self::Pressed(point) = *self {
+            post_up(point)?;
+        }
+        *self = Self::Idle;
+        Ok(())
+    }
+}
+
 struct MacOsDriver {
     kill_switch_vk: u16,
-    last_cursor: CGPoint,
+    left_button: LeftButton,
 }
 
 impl MacOsDriver {
     fn new(kill_switch_vk: u16) -> Self {
         Self {
             kill_switch_vk,
-            last_cursor: CGPoint { x: 0.0, y: 0.0 },
+            left_button: LeftButton::Idle,
         }
     }
 
@@ -453,7 +472,19 @@ impl MacOsDriver {
         Ok(())
     }
 
-    fn post_mouse(&self, event_type: u32, point: CGPoint) -> WbResult<()> {
+    fn current_cursor() -> Option<CGPoint> {
+        // A new Quartz event samples the current cursor in global display coordinates.
+        unsafe {
+            let event = CGEventCreate(core::ptr::null());
+            if event.is_null() {
+                return None;
+            }
+            let _guard = CfGuard(event.cast_const());
+            Some(CGEventGetLocation(event))
+        }
+    }
+
+    fn post_mouse(event_type: u32, point: CGPoint) -> WbResult<()> {
         // SAFETY: Creates and posts a single CGEvent mouse event, then releases it.
         unsafe {
             let ev = CGEventCreateMouseEvent(
@@ -556,20 +587,31 @@ impl LowLevelInput for MacOsDriver {
     }
 
     fn move_cursor(&mut self, x: i32, y: i32) -> WbResult<()> {
+        // Retry a previously failed release before moving to a new click target.
+        self.mouse_left_up()?;
         let pt = CGPoint {
             x: f64::from(x),
             y: f64::from(y),
         };
-        self.last_cursor = pt;
-        self.post_mouse(K_CG_EVENT_MOUSE_MOVED, pt)
+        Self::post_mouse(K_CG_EVENT_MOUSE_MOVED, pt)?;
+        self.left_button = LeftButton::Positioned(pt);
+        Ok(())
     }
 
     fn mouse_left_down(&mut self) -> WbResult<()> {
-        self.post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, self.last_cursor)
+        let LeftButton::Positioned(point) = self.left_button else {
+            return Err(WbError::UplinkAborted("no pending mouse click target".into()));
+        };
+        Self::post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, point)?;
+        self.left_button = LeftButton::Pressed(point);
+        Ok(())
     }
 
     fn mouse_left_up(&mut self) -> WbResult<()> {
-        self.post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, self.last_cursor)
+        self.left_button.release(|pressed_at| {
+            let point = Self::current_cursor().unwrap_or(pressed_at);
+            Self::post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, point)
+        })
     }
 
     fn modifier_down(&mut self, modifier: KeyModifier) -> WbResult<()> {
@@ -599,7 +641,7 @@ impl LowLevelInput for MacOsDriver {
     }
 
     fn release_all_inputs(&mut self) {
-        let _ = self.post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, self.last_cursor);
+        let _ = self.mouse_left_up();
         let _ = Self::post_key_with_flags(0x38, false, None);
         let _ = Self::post_key_with_flags(0x3B, false, None);
         let _ = Self::post_key_with_flags(0x3A, false, None);
@@ -681,5 +723,30 @@ impl UplinkInjector for MacOsInjector {
 
     fn release_all(&mut self) {
         self.inner.release_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_cleanup_only_releases_a_button_pressed_by_bridge() {
+        let target = CGPoint { x: -87.0, y: 153.0 };
+        for mut button in [LeftButton::Idle, LeftButton::Positioned(target)] {
+            button.release(|_| panic!("unexpected mouse-up")).unwrap();
+        }
+
+        let mut button = LeftButton::Pressed(target);
+        let failed = button.release(|_| Err(WbError::UplinkAborted("post failed".into())));
+        assert!(failed.is_err());
+        let mut posted = 0;
+        button.release(|point| {
+            assert_eq!((point.x, point.y), (target.x, target.y));
+            posted += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(posted, 1);
+        button.release(|_| panic!("duplicate mouse-up")).unwrap();
     }
 }
