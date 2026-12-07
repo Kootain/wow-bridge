@@ -61,28 +61,91 @@ def find_uv() -> str | None:
     return None
 
 
-def resolve_addons_dir_from_input(raw: str) -> Path | None:
-    """Accept WoW root dir, _forever_ dir, Interface dir, or Interface/AddOns dir."""
+def _is_valid_flavor_dir(flavor_dir: Path) -> bool:
+    """Confirm a `_forever_` directory is a real WoW client flavor folder."""
+    if not flavor_dir.is_dir():
+        return False
+    return any(
+        (flavor_dir / marker).exists()
+        for marker in ("Interface", ".flavor.info", "WTF", "Wow.exe", "World of Warcraft.app")
+    )
+
+
+def resolve_addons_dir_from_input(raw: str) -> tuple[Path | None, str]:
+    """Validate input path contains `_forever_` and resolve `<wow>/_forever_/Interface/AddOns`.
+
+    Accepts WoW root dir, `_forever_` dir, `_forever_/Interface`, or `_forever_/Interface/AddOns`.
+    Returns (addons_dir, error_reason).
+    """
     cleaned = raw.strip().strip('"').strip("'")
     if not cleaned:
-        return None
+        return None, "路径不能为空"
     base = Path(cleaned).expanduser()
-    candidates = [
-        base / FLAVOR / "Interface" / "AddOns",
-        base / "Interface" / "AddOns",
-        base / "AddOns",
-        base,
-    ]
-    for path in candidates:
-        if path.is_dir() and path.name.lower() == "addons":
-            return path.resolve()
-    # Allow creating Interface/AddOns if user passed a valid WoW root containing _forever_
-    flavor_dir = base / FLAVOR
-    if flavor_dir.is_dir():
-        addons = flavor_dir / "Interface" / "AddOns"
+    if not base.exists():
+        return None, f"目录不存在：{base}"
+
+    flavor_dir: Path | None = None
+    if base.name == FLAVOR:
+        flavor_dir = base
+    elif (base / FLAVOR).is_dir():
+        flavor_dir = base / FLAVOR
+    elif base.name.lower() == "interface" and base.parent.name == FLAVOR:
+        flavor_dir = base.parent
+    elif base.name.lower() == "addons" and base.parent.name.lower() == "interface" and base.parent.parent.name == FLAVOR:
+        flavor_dir = base.parent.parent
+
+    if flavor_dir is None:
+        return None, f"未在 `{base}` 下找到 `{FLAVOR}` 目录（WoW 无限服目录名为单下划线 `{FLAVOR}`）"
+    if not _is_valid_flavor_dir(flavor_dir):
+        return None, f"`{flavor_dir}` 缺少 WoW 客户端特征文件（如 Interface / .flavor.info / Wow.exe / World of Warcraft.app）"
+
+    addons = flavor_dir / "Interface" / "AddOns"
+    if not addons.is_dir():
         addons.mkdir(parents=True, exist_ok=True)
-        return addons.resolve()
-    return None
+    return addons.resolve(), ""
+
+
+def _macos_discover_wow_dirs() -> list[Path]:
+    found: list[Path] = [
+        Path("/Applications/World of Warcraft"),
+        Path.home() / "Applications" / "World of Warcraft",
+        Path.home() / "Games" / "World of Warcraft",
+    ]
+    volumes = Path("/Volumes")
+    if volumes.is_dir():
+        for vol in sorted(volumes.iterdir()):
+            found.append(vol / "World of Warcraft")
+            found.append(vol / "Games" / "World of Warcraft")
+
+    # Check Battle.net.config default install path if present
+    bnet_cfg = Path.home() / "Library" / "Application Support" / "Battle.net" / "Battle.net.config"
+    if bnet_cfg.is_file():
+        try:
+            cfg = json.loads(bnet_cfg.read_text(encoding="utf-8"))
+            default_path = cfg.get("Client", {}).get("Install", {}).get("DefaultInstallPath")
+            if isinstance(default_path, str) and default_path:
+                found.append(Path(default_path) / "World of Warcraft")
+                found.append(Path(default_path))
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    # Fallback: Spotlight search for `_forever_` folder anywhere on macOS
+    if not any(_is_valid_flavor_dir(p / FLAVOR) for p in found):
+        try:
+            res = subprocess.run(
+                ["mdfind", f"kMDItemFSName == '{FLAVOR}'"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            for line in res.stdout.splitlines():
+                p = Path(line.strip())
+                if p.name == FLAVOR and _is_valid_flavor_dir(p):
+                    found.append(p.parent)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return found
 
 
 def guess_wow_dir() -> str:
@@ -95,19 +158,12 @@ def guess_wow_dir() -> str:
             Path("F:/World of Warcraft"),
         ]
     elif IS_MACOS:
-        candidates = [
-            Path("/Applications/World of Warcraft"),
-            Path.home() / "Applications" / "World of Warcraft",
-        ]
-        volumes = Path("/Volumes")
-        if volumes.is_dir():
-            for vol in sorted(volumes.iterdir()):
-                candidates.append(vol / "World of Warcraft")
+        candidates = _macos_discover_wow_dirs()
     else:
         candidates = [Path.home() / "Games" / "World of Warcraft"]
 
     for c in candidates:
-        if (c / FLAVOR).is_dir():
+        if _is_valid_flavor_dir(c / FLAVOR):
             return str(c)
     return ""
 
@@ -117,11 +173,11 @@ def load_or_prompt_addons_dir(*, reset: bool) -> Path:
         try:
             saved = json.loads(LOCAL_CONFIG.read_text(encoding="utf-8"))
             wow_dir = str(saved.get("wow_dir") or "")
-            addons = resolve_addons_dir_from_input(wow_dir)
+            addons, err = resolve_addons_dir_from_input(wow_dir)
             if addons is not None:
                 log("CONFIG", f"Using saved WoW path ({LOCAL_CONFIG.name}): {addons}")
                 return addons
-            log("CONFIG", f"Saved WoW path is no longer valid: {wow_dir!r}")
+            log("CONFIG", f"Saved WoW path invalid ({err}); re-prompting.")
         except (OSError, ValueError):
             log("CONFIG", f"Could not read {LOCAL_CONFIG.name}; re-prompting.")
 
@@ -130,13 +186,13 @@ def load_or_prompt_addons_dir(*, reset: bool) -> Path:
     print("")
     print(f"首次配置：请输入 World of Warcraft 安装目录（例如 {example}）")
     while True:
-        prompt = f"WoW 目录 [回车使用 {suggested}]: " if suggested else "WoW 目录: "
+        prompt = f"WoW 目录 [自动发现，回车确认: {suggested}]: " if suggested else "WoW 目录: "
         try:
             entered = input(prompt).strip()
         except EOFError as exc:
             raise SystemExit("ERROR: 非交互终端且未找到 .deploy.local.json，请先交互运行一次配置 WoW 目录。") from exc
         raw = entered or suggested
-        addons = resolve_addons_dir_from_input(raw)
+        addons, err = resolve_addons_dir_from_input(raw)
         if addons is not None:
             LOCAL_CONFIG.write_text(
                 json.dumps({"wow_dir": raw, "addons_dir": str(addons)}, ensure_ascii=False, indent=2) + "\n",
@@ -144,7 +200,7 @@ def load_or_prompt_addons_dir(*, reset: bool) -> Path:
             )
             log("CONFIG", f"Saved WoW path to {LOCAL_CONFIG} (ignored by git)")
             return addons
-        print(f"未在 `{raw}` 下找到 `{FLAVOR}/Interface/AddOns`，请重新输入正确的 World of Warcraft 目录。")
+        print(f"校验失败：{err}。请重新输入。")
 
 
 def stop_existing_daemons(*, dry_run: bool) -> None:
