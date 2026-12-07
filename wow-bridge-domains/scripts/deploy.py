@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""One-click build, WoW addon install, and daemon launcher for Windows & macOS.
+"""Zero-config one-click deploy for Windows & macOS.
 
-Typical usage:
-    python scripts/deploy.py                   # Stop old daemon -> cargo build -> install addons -> start daemon
-    python scripts/deploy.py --foreground      # Run daemon in the current console (--no-tray)
-    python scripts/deploy.py --skip-build      # Re-install addons & restart daemon without rebuilding
-    python scripts/deploy.py --no-start        # Build & install addons only
-    python scripts/deploy.py --include-demo    # Also install WowBridgeDemo & WowBridgeDomains_DemoApp
-    python scripts/deploy.py -- --focus-on-command   # Pass extra flags to wow-domains-daemon
+Defaults (all enabled automatically):
+  1. Prompt once for World of Warcraft directory -> saved to .deploy.local.json (gitignored)
+  2. Stop existing wow-domains-daemon / wow-bridge-daemon
+  3. Build wow-domains-daemon (cargo --release)
+  4. Install Layer 1 (WowBridge) + Layer 2 (WowBridgeDomains_*) into _forever_/Interface/AddOns
+  5. Update Python SDKs (wow-bridge + wow-bridge-domains) via uv or pip
+  6. Start wow-domains-daemon in background with --focus-on-command enabled
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import shutil
@@ -24,8 +25,11 @@ from pathlib import Path
 IS_WINDOWS = platform.system() == "Windows"
 IS_MACOS = platform.system() == "Darwin"
 
+FLAVOR = "_forever_"
 DOMAINS_ROOT = Path(__file__).resolve().parent.parent
-BRIDGE_ROOT = DOMAINS_ROOT.parent / "wow-bridge"
+WORKSPACE_ROOT = DOMAINS_ROOT.parent
+BRIDGE_ROOT = WORKSPACE_ROOT / "wow-bridge"
+LOCAL_CONFIG = DOMAINS_ROOT / ".deploy.local.json"
 DAEMON_MANIFEST = DOMAINS_ROOT / "daemon" / "Cargo.toml"
 DAEMON_BIN_NAME = "wow-domains-daemon.exe" if IS_WINDOWS else "wow-domains-daemon"
 DAEMON_BIN = DOMAINS_ROOT / "daemon" / "target" / "release" / DAEMON_BIN_NAME
@@ -45,58 +49,107 @@ def find_cargo() -> str:
     raise SystemExit("ERROR: `cargo` not found. Install Rust toolchain first (https://rustup.rs).")
 
 
-def find_addons_dir(explicit: str, flavor: str) -> Path:
-    if explicit:
-        path = Path(explicit).expanduser()
-        if not path.is_dir():
-            raise SystemExit(f"ERROR: Specified --addons-dir does not exist: {path}")
-        return path
+def find_uv() -> str | None:
+    uv = shutil.which("uv")
+    if uv:
+        return uv
+    exe = "uv.exe" if IS_WINDOWS else "uv"
+    for base in (Path.home() / ".local" / "bin", Path.home() / ".cargo" / "bin"):
+        candidate = base / exe
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
-    env_dir = os.environ.get("WOW_ADDONS_DIR", "").strip()
-    if env_dir:
-        path = Path(env_dir).expanduser()
-        if path.is_dir():
-            return path
 
-    candidates: list[Path] = []
+def resolve_addons_dir_from_input(raw: str) -> Path | None:
+    """Accept WoW root dir, _forever_ dir, Interface dir, or Interface/AddOns dir."""
+    cleaned = raw.strip().strip('"').strip("'")
+    if not cleaned:
+        return None
+    base = Path(cleaned).expanduser()
+    candidates = [
+        base / FLAVOR / "Interface" / "AddOns",
+        base / "Interface" / "AddOns",
+        base / "AddOns",
+        base,
+    ]
+    for path in candidates:
+        if path.is_dir() and path.name.lower() == "addons":
+            return path.resolve()
+    # Allow creating Interface/AddOns if user passed a valid WoW root containing _forever_
+    flavor_dir = base / FLAVOR
+    if flavor_dir.is_dir():
+        addons = flavor_dir / "Interface" / "AddOns"
+        addons.mkdir(parents=True, exist_ok=True)
+        return addons.resolve()
+    return None
+
+
+def guess_wow_dir() -> str:
     if IS_WINDOWS:
-        for base in (
+        candidates = [
             Path("E:/World of Warcraft"),
             Path("D:/World of Warcraft"),
             Path("C:/Program Files (x86)/World of Warcraft"),
             Path("C:/World of Warcraft"),
             Path("F:/World of Warcraft"),
-        ):
-            candidates.append(base / flavor / "Interface" / "AddOns")
+        ]
     elif IS_MACOS:
-        candidates.extend(
-            [
-                Path("/Applications/World of Warcraft") / flavor / "Interface" / "AddOns",
-                Path.home() / "Applications" / "World of Warcraft" / flavor / "Interface" / "AddOns",
-            ]
-        )
+        candidates = [
+            Path("/Applications/World of Warcraft"),
+            Path.home() / "Applications" / "World of Warcraft",
+        ]
         volumes = Path("/Volumes")
         if volumes.is_dir():
             for vol in sorted(volumes.iterdir()):
-                candidates.append(vol / "World of Warcraft" / flavor / "Interface" / "AddOns")
+                candidates.append(vol / "World of Warcraft")
     else:
-        candidates.append(Path.home() / "Games" / "World of Warcraft" / flavor / "Interface" / "AddOns")
+        candidates = [Path.home() / "Games" / "World of Warcraft"]
 
-    for candidate in candidates:
-        if candidate.is_dir():
-            return candidate
+    for c in candidates:
+        if (c / FLAVOR).is_dir():
+            return str(c)
+    return ""
 
-    checked = "\n  - ".join(str(c) for c in candidates)
-    raise SystemExit(
-        f"ERROR: Could not auto-detect World of Warcraft AddOns directory for flavor '{flavor}'.\n"
-        f"Checked:\n  - {checked}\n"
-        f"Pass --addons-dir <path> or set WOW_ADDONS_DIR."
-    )
+
+def load_or_prompt_addons_dir(*, reset: bool) -> Path:
+    if not reset and LOCAL_CONFIG.is_file():
+        try:
+            saved = json.loads(LOCAL_CONFIG.read_text(encoding="utf-8"))
+            wow_dir = str(saved.get("wow_dir") or "")
+            addons = resolve_addons_dir_from_input(wow_dir)
+            if addons is not None:
+                log("CONFIG", f"Using saved WoW path ({LOCAL_CONFIG.name}): {addons}")
+                return addons
+            log("CONFIG", f"Saved WoW path is no longer valid: {wow_dir!r}")
+        except (OSError, ValueError):
+            log("CONFIG", f"Could not read {LOCAL_CONFIG.name}; re-prompting.")
+
+    suggested = guess_wow_dir()
+    example = r"E:\World of Warcraft" if IS_WINDOWS else "/Applications/World of Warcraft"
+    print("")
+    print(f"首次配置：请输入 World of Warcraft 安装目录（例如 {example}）")
+    while True:
+        prompt = f"WoW 目录 [回车使用 {suggested}]: " if suggested else "WoW 目录: "
+        try:
+            entered = input(prompt).strip()
+        except EOFError as exc:
+            raise SystemExit("ERROR: 非交互终端且未找到 .deploy.local.json，请先交互运行一次配置 WoW 目录。") from exc
+        raw = entered or suggested
+        addons = resolve_addons_dir_from_input(raw)
+        if addons is not None:
+            LOCAL_CONFIG.write_text(
+                json.dumps({"wow_dir": raw, "addons_dir": str(addons)}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            log("CONFIG", f"Saved WoW path to {LOCAL_CONFIG} (ignored by git)")
+            return addons
+        print(f"未在 `{raw}` 下找到 `{FLAVOR}/Interface/AddOns`，请重新输入正确的 World of Warcraft 目录。")
 
 
 def stop_existing_daemons(*, dry_run: bool) -> None:
     targets = ["wow-domains-daemon", "wow-bridge-daemon"]
-    log("STOP", f"Stopping any running {', '.join(targets)} processes...")
+    log("STOP", f"Stopping any running {', '.join(targets)}...")
     if dry_run:
         return
 
@@ -149,103 +202,91 @@ def _remove_path(path: Path) -> None:
         shutil.rmtree(path)
 
 
-def _install_one_addon(src: Path, dst: Path, *, use_symlink: bool, dry_run: bool) -> int:
+def _install_one_addon(src: Path, dst: Path, *, dry_run: bool) -> int:
     files = sum(1 for p in src.rglob("*") if p.is_file())
-    mode = "SYMLINK" if use_symlink else "COPY"
     if dry_run:
-        log("ADDON", f"[dry-run {mode}] {src.name} ({files} files) -> {dst}")
+        log("ADDON", f"[dry-run] {src.name} ({files} files) -> {dst}")
         return files
     if dst.exists() or dst.is_symlink():
         _remove_path(dst)
-    if use_symlink:
-        os.symlink(src, dst, target_is_directory=True)
-    else:
-        shutil.copytree(src, dst)
-    log("ADDON", f"[{mode}] {src.name} ({files} files) -> {dst}")
+    shutil.copytree(src, dst)
+    log("ADDON", f"Installed {src.name} ({files} files) -> {dst}")
     return files
 
 
-def install_addons(addons_dir: Path, *, include_demo: bool, use_symlink: bool, dry_run: bool) -> list[str]:
+def install_addons(addons_dir: Path, *, dry_run: bool) -> None:
     installed: list[str] = []
 
-    # Clean legacy WowDomains_* directories to avoid duplicate entries in WoW
     for legacy in sorted(addons_dir.glob("WowDomains_*")):
         if legacy.is_dir() or legacy.is_symlink():
             log("CLEAN", f"Removing legacy {legacy.name}")
             if not dry_run:
                 _remove_path(legacy)
 
-    # 1. Layer 1 base addon: WowBridge
     base_addon = BRIDGE_ROOT / "addon" / "WowBridge"
     if (base_addon / "WowBridge.toc").is_file():
-        _install_one_addon(base_addon, addons_dir / "WowBridge", use_symlink=use_symlink, dry_run=dry_run)
+        _install_one_addon(base_addon, addons_dir / "WowBridge", dry_run=dry_run)
         installed.append("WowBridge")
-    else:
-        log("WARN", f"Layer 1 base addon not found at {base_addon}; skipping WowBridge.")
 
-    if include_demo:
-        demo_l1 = BRIDGE_ROOT / "examples" / "WowBridgeDemo"
-        if (demo_l1 / "WowBridgeDemo.toc").is_file():
-            _install_one_addon(demo_l1, addons_dir / "WowBridgeDemo", use_symlink=use_symlink, dry_run=dry_run)
-            installed.append("WowBridgeDemo")
-
-    # 2. Layer 2 domain addons (every folder in addon/ containing <name>.toc)
-    domain_addon_root = DOMAINS_ROOT / "addon"
-    for entry in sorted(domain_addon_root.iterdir()):
-        if not entry.is_dir():
-            continue
-        toc = entry / f"{entry.name}.toc"
-        if toc.is_file():
-            _install_one_addon(entry, addons_dir / entry.name, use_symlink=use_symlink, dry_run=dry_run)
+    for entry in sorted((DOMAINS_ROOT / "addon").iterdir()):
+        if entry.is_dir() and (entry / f"{entry.name}.toc").is_file():
+            _install_one_addon(entry, addons_dir / entry.name, dry_run=dry_run)
             installed.append(entry.name)
 
-    if include_demo:
-        demo_l2 = DOMAINS_ROOT / "examples" / "WowBridgeDomains_DemoApp"
-        if (demo_l2 / "WowBridgeDomains_DemoApp.toc").is_file():
-            _install_one_addon(
-                demo_l2, addons_dir / "WowBridgeDomains_DemoApp", use_symlink=use_symlink, dry_run=dry_run
-            )
-            installed.append("WowBridgeDomains_DemoApp")
-
     log("ADDON", f"Installed {len(installed)} addons into {addons_dir}: {', '.join(installed)}")
-    return installed
+
+
+def _sdk_python_targets() -> list[Path]:
+    targets: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(py: Path) -> None:
+        if py.is_file():
+            resolved = py.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                targets.append(py)
+
+    # Prefer wow-ah-collector venv when present alongside wow-bridge-domains
+    ah_venv = WORKSPACE_ROOT / "wow-ah" / "wow-ah-collector" / ".venv"
+    add(ah_venv / ("Scripts/python.exe" if IS_WINDOWS else "bin/python"))
+    add(Path(sys.executable))
+    return targets
 
 
 def install_python_sdks(*, dry_run: bool) -> None:
-    targets: list[Path] = []
-    if (BRIDGE_ROOT / "sdk" / "python").is_dir():
-        targets.append(BRIDGE_ROOT / "sdk" / "python")
-    if (DOMAINS_ROOT / "sdk" / "python").is_dir():
-        targets.append(DOMAINS_ROOT / "sdk" / "python")
-    if not targets:
-        log("SDK", "No Python SDK directories found; skipping.")
+    sdks = [p for p in (BRIDGE_ROOT / "sdk" / "python", DOMAINS_ROOT / "sdk" / "python") if p.is_dir()]
+    if not sdks:
         return
-    cmd = [sys.executable, "-m", "pip", "install", "--no-build-isolation"]
-    for t in targets:
-        cmd.extend(["-e", str(t)])
-    log("SDK", "Running: " + " ".join(cmd))
-    if not dry_run:
-        subprocess.run(cmd, check=True)
+    uv = find_uv()
+    for py in _sdk_python_targets():
+        if uv:
+            cmd = [uv, "pip", "install", "--python", str(py), "--no-build-isolation"]
+        else:
+            has_pip = subprocess.run(
+                [str(py), "-m", "pip", "--version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode == 0
+            if not has_pip:
+                log("SDK", f"Skipping {py} (neither uv nor pip available)")
+                continue
+            cmd = [str(py), "-m", "pip", "install", "--no-build-isolation"]
+        for sdk in sdks:
+            cmd.extend(["-e", str(sdk)])
+        log("SDK", "Running: " + " ".join(cmd))
+        if not dry_run:
+            subprocess.run(cmd, check=True)
 
 
-def start_daemon(*, foreground: bool, daemon_args: list[str], dry_run: bool) -> None:
+def start_daemon(*, dry_run: bool) -> None:
     if not dry_run and not DAEMON_BIN.is_file():
-        raise SystemExit(
-            f"ERROR: Daemon binary not found at {DAEMON_BIN}. Run without --skip-build first."
-        )
+        raise SystemExit(f"ERROR: Daemon binary not found at {DAEMON_BIN}.")
 
-    args = list(daemon_args)
-    if foreground and "--no-tray" not in args:
-        args.insert(0, "--no-tray")
-
-    cmd = [str(DAEMON_BIN), *args]
-    mode_label = "foreground" if foreground else "background"
-    log("START", f"Launching daemon ({mode_label}): {' '.join(cmd)}")
+    cmd = [str(DAEMON_BIN), "--focus-on-command"]
+    log("START", f"Launching daemon: {' '.join(cmd)}")
     if dry_run:
-        return
-
-    if foreground:
-        subprocess.run(cmd, cwd=str(DOMAINS_ROOT), check=False)
         return
 
     if IS_WINDOWS:
@@ -278,70 +319,33 @@ def start_daemon(*, foreground: bool, daemon_args: list[str], dry_run: bool) -> 
             close_fds=True,
         )
         handle.close()
-        log("START", f"Daemon stdout/stderr redirected to {out_log}")
+        log("START", f"Daemon logs -> {out_log}")
 
     time.sleep(1.2)
     rc = proc.poll()
     if rc is not None:
         raise SystemExit(f"ERROR: wow-domains-daemon exited immediately with code {rc}.")
-    log("OK", f"wow-domains-daemon is running (PID {proc.pid}).")
-
-
-def parse_cli(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
-    if "--" in argv:
-        split = argv.index("--")
-        own_argv, daemon_args = argv[:split], argv[split + 1 :]
-    else:
-        own_argv, daemon_args = argv, []
-
-    parser = argparse.ArgumentParser(
-        description="Build wow-domains-daemon, install WoW addons (WowBridge + WowBridgeDomains_*), and launch daemon on Windows & macOS."
-    )
-    parser.add_argument("--flavor", default="_forever_", help="WoW flavor folder (default: _forever_, e.g. _retail_, _classic_).")
-    parser.add_argument("--addons-dir", default="", help="Explicit path to WoW Interface/AddOns (auto-detected if omitted).")
-    parser.add_argument("--include-demo", action="store_true", help="Also install WowBridgeDemo and WowBridgeDomains_DemoApp.")
-    parser.add_argument("--symlink", action="store_true", help="Symlink addon folders instead of copying (for active Lua dev).")
-    parser.add_argument("--skip-build", action="store_true", help="Skip cargo release build.")
-    parser.add_argument("--skip-addons", action="store_true", help="Skip installing WoW addons.")
-    parser.add_argument("--install-sdk", action="store_true", help="Also pip install -e the Python SDKs into the active Python.")
-    parser.add_argument("--no-stop", action="store_true", help="Do not stop existing daemon processes first.")
-    parser.add_argument("--no-start", action="store_true", help="Build and install without launching the daemon.")
-    parser.add_argument("--foreground", action="store_true", help="Run daemon in the foreground console (adds --no-tray).")
-    parser.add_argument("--dry-run", action="store_true", help="Show planned actions without modifying files or processes.")
-    parsed, extra_args = parser.parse_known_args(own_argv)
-    return parsed, [*extra_args, *daemon_args]
+    log("OK", f"wow-domains-daemon is running (PID {proc.pid}, focus-on-command ON).")
 
 
 def main() -> int:
-    args, daemon_args = parse_cli(sys.argv[1:])
+    parser = argparse.ArgumentParser(
+        description="一键部署 wow-bridge-domains（编译 + 装 _forever_ 插件 + 更新 Python SDK + 自动切前台启动 daemon）。"
+    )
+    parser.add_argument("--reset-config", action="store_true", help="重新输入并保存 World of Warcraft 目录。")
+    parser.add_argument("--skip-build", action="store_true", help="跳过 cargo 编译，仅更新插件/SDK 并重启 daemon。")
+    parser.add_argument("--dry-run", action="store_true", help="仅预览执行步骤，不实际修改。")
+    args = parser.parse_args()
+
     log("INFO", f"OS={platform.system()} | Repo={DOMAINS_ROOT}")
-
-    addons_dir = None if args.skip_addons else find_addons_dir(args.addons_dir, args.flavor)
-
-    if not args.no_stop and (not args.skip_build or not args.no_start):
-        stop_existing_daemons(dry_run=args.dry_run)
-
+    addons_dir = load_or_prompt_addons_dir(reset=args.reset_config)
+    stop_existing_daemons(dry_run=args.dry_run)
     if not args.skip_build:
         build_daemon(dry_run=args.dry_run)
-
-    if addons_dir is not None:
-        install_addons(
-            addons_dir,
-            include_demo=args.include_demo,
-            use_symlink=args.symlink,
-            dry_run=args.dry_run,
-        )
-
-    if args.install_sdk:
-        install_python_sdks(dry_run=args.dry_run)
-
-    if not args.no_start:
-        start_daemon(foreground=args.foreground, daemon_args=daemon_args, dry_run=args.dry_run)
-
-    if addons_dir is not None:
-        log("DONE", "If WoW is already running, type /reload in-game to load the updated addons.")
-    else:
-        log("DONE", "Deployment complete.")
+    install_addons(addons_dir, dry_run=args.dry_run)
+    install_python_sdks(dry_run=args.dry_run)
+    start_daemon(dry_run=args.dry_run)
+    log("DONE", "部署完成！如 WoW 已开启，请在游戏内输入 /reload 加载最新插件。")
     return 0
 
 

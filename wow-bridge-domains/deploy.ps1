@@ -1,12 +1,7 @@
-<#
+﻿<#
 .SYNOPSIS
-    One-click Windows deploy for wow-bridge-domains:
-    stop old daemon -> cargo build --release -> install WowBridge + WowBridgeDomains_* addons -> start daemon.
-.EXAMPLE
-    .\deploy.ps1
-    .\deploy.ps1 --flavor _forever_ --include-demo
-    .\deploy.ps1 --skip-build
-    .\deploy.ps1 --foreground -- --focus-on-command
+    一键部署（Windows）：编译 -> 装 _forever_ 插件 -> 更新 Python SDK -> 开启自动切前台启动 daemon。
+    首次运行会提示输入 WoW 目录并保存到 .deploy.local.json（已 gitignore）。
 #>
 $ErrorActionPreference = 'Stop'
 
@@ -25,7 +20,7 @@ if (-not $python) {
     }
 }
 if (-not $python) {
-    throw 'Python 3 not found on PATH. Install Python 3 or run scripts/deploy.py with your venv python.'
+    throw 'Python 3 not found on PATH.'
 }
 
 if ($python -eq 'py') {
