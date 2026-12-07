@@ -317,7 +317,7 @@ def install_python_sdks(*, dry_run: bool) -> None:
     uv = find_uv()
     for py in _sdk_python_targets():
         if uv:
-            cmd = [uv, "pip", "install", "--python", str(py), "--no-build-isolation"]
+            cmd = [uv, "pip", "install", "--python", str(py)]
         else:
             has_pip = subprocess.run(
                 [str(py), "-m", "pip", "--version"],
@@ -328,7 +328,7 @@ def install_python_sdks(*, dry_run: bool) -> None:
             if not has_pip:
                 log("SDK", f"Skipping {py} (neither uv nor pip available)")
                 continue
-            cmd = [str(py), "-m", "pip", "install", "--no-build-isolation"]
+            cmd = [str(py), "-m", "pip", "install"]
         for sdk in sdks:
             cmd.extend(["-e", str(sdk)])
         log("SDK", "Running: " + " ".join(cmd))
