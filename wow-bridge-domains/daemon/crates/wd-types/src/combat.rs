@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+fn default_neg_one_i32() -> i32 {
+    -1
+}
+
+fn default_cooldown_kind() -> String {
+    "spell".to_string()
+}
+
 /// HP & power readings for a single unit (`player`, `target`, or `focus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,7 +37,7 @@ impl UnitVitals {
 }
 
 /// Decoded `combat.vitals` state merging `State("vitals_meta")` and `GlyphModule("dom_v")`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VitalsState {
     pub combat: bool,
@@ -37,8 +45,16 @@ pub struct VitalsState {
     pub target_exists: bool,
     pub target_dead: bool,
     pub target_hostile: bool,
+    pub target_name: String,
     pub focus_exists: bool,
     pub power_type: i32,
+    pub shapeshift_form: i32,
+    #[serde(default = "default_neg_one_i32")]
+    pub secondary_power_type: i32,
+    pub secondary_power: Option<i64>,
+    pub secondary_power_max: Option<i64>,
+    pub pet_exists: bool,
+    pub pet_dead: bool,
     pub player: UnitVitals,
     pub target: Option<UnitVitals>,
     pub focus: Option<UnitVitals>,
@@ -46,7 +62,33 @@ pub struct VitalsState {
     pub complete: bool,
 }
 
-/// Single buff/debuff entry parsed from `dom_pb`/`dom_pd`/`dom_tb`/`dom_td`.
+impl Default for VitalsState {
+    fn default() -> Self {
+        Self {
+            combat: false,
+            player_dead: false,
+            target_exists: false,
+            target_dead: false,
+            target_hostile: false,
+            target_name: String::new(),
+            focus_exists: false,
+            power_type: 0,
+            shapeshift_form: 0,
+            secondary_power_type: -1,
+            secondary_power: None,
+            secondary_power_max: None,
+            pet_exists: false,
+            pet_dead: false,
+            player: UnitVitals::default(),
+            target: None,
+            focus: None,
+            available: false,
+            complete: false,
+        }
+    }
+}
+
+/// Single buff/debuff entry parsed from `dom_pb`/`dom_pd`/`dom_tb`/`dom_td`/`dom_tdp`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuraEntry {
@@ -65,7 +107,7 @@ pub struct AuraGroupSnapshot {
     pub complete: bool,
 }
 
-/// Decoded `combat.auras` state across player/target buffs & debuffs.
+/// Decoded `combat.auras` state across player/target buffs & debuffs (including player-only target debuffs).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AurasState {
@@ -73,6 +115,7 @@ pub struct AurasState {
     pub player_debuffs: AuraGroupSnapshot,
     pub target_buffs: AuraGroupSnapshot,
     pub target_debuffs: AuraGroupSnapshot,
+    pub target_own_debuffs: AuraGroupSnapshot,
     pub available: bool,
     pub complete: bool,
 }
@@ -88,6 +131,9 @@ pub struct CastingState {
     pub spell_name: String,
     pub start_ms: i64,
     pub end_ms: i64,
+    pub elapsed_ms: i64,
+    pub remaining_ms: i64,
+    pub total_cast_ms: i64,
     pub not_interruptible: bool,
     pub is_trade_skill: bool,
     pub target_casting: bool,
@@ -103,7 +149,9 @@ impl CastingState {
     }
 
     pub fn duration_ms(&self) -> i64 {
-        if self.end_ms > self.start_ms && self.start_ms > 0 {
+        if self.total_cast_ms > 0 {
+            self.total_cast_ms
+        } else if self.end_ms > self.start_ms && self.start_ms > 0 {
             self.end_ms - self.start_ms
         } else {
             0
@@ -111,7 +159,7 @@ impl CastingState {
     }
 }
 
-/// Decoded `combat.cast` event.
+/// Decoded `combat.cast` event with daemon monotonic timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CastEvent {
@@ -121,18 +169,37 @@ pub struct CastEvent {
     pub spell_name: String,
     pub seq: u16,
     pub lost: u16,
+    pub received_at_ns: u64,
 }
 
-/// Single actively cooling spell from `GlyphModule("dom_cd")`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+/// Single actively cooling spell or item from `GlyphModule("dom_cd")`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CooldownEntry {
+    #[serde(default = "default_cooldown_kind")]
+    pub kind: String,
     pub tag: String,
     pub spell_id: Option<i64>,
+    pub item_id: Option<i64>,
     pub name: String,
     pub remaining_sec: Option<f64>,
     pub remaining_text: String,
     pub charges: Option<i64>,
+}
+
+impl Default for CooldownEntry {
+    fn default() -> Self {
+        Self {
+            kind: default_cooldown_kind(),
+            tag: String::new(),
+            spell_id: None,
+            item_id: None,
+            name: String::new(),
+            remaining_sec: None,
+            remaining_text: String::new(),
+            charges: None,
+        }
+    }
 }
 
 /// Decoded `combat.cooldowns` state from `GlyphModule("dom_cd")`.
@@ -173,6 +240,72 @@ pub struct EncounterEvent {
 #[serde(default)]
 pub struct PlayerDeadEvent {
     pub alive: bool,
+    pub seq: u16,
+    pub lost: u16,
+}
+
+/// Decoded `combat.log` state merging `State("log_filter")` and `GlyphModule("dom_clog")`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CombatLogState {
+    pub enabled: bool,
+    pub restricted: bool,
+    pub filter_index: i32,
+    pub filter_name: String,
+    pub source_flags: u32,
+    pub dest_flags: u32,
+    pub enabled_events_count: i32,
+    pub unit_icons: bool,
+    pub timestamp: bool,
+    pub full_text: bool,
+    pub is_temp_filter: bool,
+    pub dropped_in_addon: u64,
+    pub last_seq: u64,
+    pub available: bool,
+    pub complete: bool,
+}
+
+/// Single ordered combat log line decoded from `GlyphModule("dom_clog")` and emitted as `combat.log`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CombatLogEntryEvent {
+    pub seq: u64,
+    pub lost: u32,
+    pub text: String,
+    pub received_at_ns: u64,
+}
+
+/// Decoded `combat.meter` real-time state from `State("domain.combat", "meter")`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeterState {
+    pub available: bool,
+    pub in_combat: bool,
+    pub cvar_enabled: bool,
+    pub current_session_id: i64,
+    pub last_completed_session_id: i64,
+    pub session_count: i32,
+    pub current_session_name: String,
+}
+
+/// Decoded `combat.meter_updated` event.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeterUpdatedEvent {
+    pub current_session_id: i64,
+    pub last_completed_session_id: i64,
+    pub session_count: i32,
+    pub in_combat: bool,
+    pub reason: String,
+    pub seq: u16,
+    pub lost: u16,
+}
+
+/// Decoded `combat.meter_reset` event.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeterResetEvent {
+    pub reset: bool,
     pub seq: u16,
     pub lost: u16,
 }

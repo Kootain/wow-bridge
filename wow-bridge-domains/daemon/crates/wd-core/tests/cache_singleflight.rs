@@ -359,3 +359,192 @@ fn core_registry_cache_invalidated_by_app_changed_and_epoch_reset() {
     }
     assert_eq!(ext.cache().metrics().entries, 0);
 }
+
+#[test]
+fn character_queries_cache_invalidate_on_events_and_sync_actionbars_to_dispatcher() {
+    let mut ext = WowDomainsExtension::new();
+    {
+        let mut actions = Vec::new();
+        let mut ctx = ExtensionContext {
+            uplink_mode: UplinkMode::Interactive,
+            actions: &mut actions,
+        };
+        ext.on_server_msg(
+            &ServerMsg::StateFrame {
+                fast_seq: 1,
+                captured_at_ns: 1000,
+                chat_open: false,
+                cmd_box_open: false,
+                slots: vec![StateSlotEntry {
+                    ns: "domain.core".into(),
+                    name: "hub".into(),
+                    ns_id: 1,
+                    slot_id: 1,
+                    codec: CodecKind::MiniPack,
+                    payload: minipack::encode(
+                        &MpValue::Array(vec![
+                            MpValue::UInt(1),
+                            MpValue::Str("ArcaneMage".into()),
+                            MpValue::Str("Forever".into()),
+                            MpValue::UInt(0),
+                        ]),
+                        true,
+                    ),
+                }],
+            },
+            &mut ctx,
+        );
+        ext.on_server_msg(
+            &ServerMsg::Stream {
+                ns: "domain.core".into(),
+                name: "registry".into(),
+                ns_id: 1,
+                topic_id: 1,
+                mode: StreamMode::Latest,
+                seq: 1,
+                chunk_count: 1,
+                received_at_ns: 1000,
+                codec: CodecKind::MiniPack,
+                payload: minipack::encode(
+                    &MpValue::Map(vec![
+                        (
+                            MpValue::Str("d".into()),
+                            MpValue::Array(vec![MpValue::Str("character".into())]),
+                        ),
+                        (
+                            MpValue::Str("c".into()),
+                            MpValue::Map(vec![(
+                                MpValue::Str("character".into()),
+                                MpValue::Array(vec![
+                                    MpValue::Str("profile".into()),
+                                    MpValue::Str("spellbook".into()),
+                                    MpValue::Str("actionbars".into()),
+                                ]),
+                            )]),
+                        ),
+                        (MpValue::Str("a".into()), MpValue::Map(vec![])),
+                    ]),
+                    true,
+                ),
+            },
+            &mut ctx,
+        );
+    }
+
+    // 1. Query character.actionbars.snapshot
+    let req = DomainGetRequest {
+        domain: "character".into(),
+        capability: "actionbars".into(),
+        method: "actionbars.snapshot".into(),
+        cache_policy: CachePolicy::Default,
+        ..DomainGetRequest::default()
+    };
+    let req_bytes = rmp_serde::to_vec_named(&req).unwrap();
+    let mut actions = Vec::new();
+    {
+        let mut ctx = ExtensionContext {
+            uplink_mode: UplinkMode::Interactive,
+            actions: &mut actions,
+        };
+        ext.on_ext_request(1, 10, CHANNEL_DOMAIN_GET, &req_bytes, &mut ctx);
+    }
+    let lid = match actions[0] {
+        ExtensionAction::LocalQuery { local_req_id, .. } => local_req_id,
+        _ => panic!("expected LocalQuery for actionbars.snapshot"),
+    };
+
+    // 2. Deliver actionbars snapshot -> caches AND syncs into CombatDispatcher!
+    let ab_json = serde_json::json!({
+        "revision": 1,
+        "slots": [{
+            "slot": 1,
+            "kind": "spell",
+            "id": 10199,
+            "name": "火焰冲击",
+            "resolved_spell_id": 10199,
+            "has_stopcasting": false,
+            "bindings": [{
+                "raw": "2",
+                "key": "2",
+                "modifiers": [],
+                "dispatchable": true
+            }],
+            "page_or_bar": "ACTIONBUTTON"
+        }]
+    });
+    actions.clear();
+    {
+        let mut ctx = ExtensionContext {
+            uplink_mode: UplinkMode::Interactive,
+            actions: &mut actions,
+        };
+        ext.on_local_rpc_msg(
+            ServerMsg::QueryResult {
+                client_req_id: lid,
+                results: vec![QueryItemResult {
+                    ns: "domain.character".into(),
+                    method: "actionbars.snapshot".into(),
+                    status: ResponseStatus::Ok,
+                    codec: CodecKind::MiniPack,
+                    payload: minipack::encode(&wd_core::decoder::json_to_mp(&ab_json), true),
+                    error: None,
+                }],
+                rtt_ms: 12.0,
+                retries: 0,
+            },
+            &mut ctx,
+        );
+    }
+    assert_eq!(ext.cache().metrics().entries, 1);
+    assert_eq!(ext.dispatcher().status().actionbar_slots_cached, 1);
+
+    // 3. Second request hits cache even in ReadOnly mode
+    actions.clear();
+    {
+        let mut ctx = ExtensionContext {
+            uplink_mode: UplinkMode::ReadOnly,
+            actions: &mut actions,
+        };
+        ext.on_ext_request(1, 11, CHANNEL_DOMAIN_GET, &req_bytes, &mut ctx);
+    }
+    match &actions[0] {
+        ExtensionAction::SendExtResp {
+            ok: true, payload, ..
+        } => {
+            let resp: DomainGetResponse = rmp_serde::from_slice(payload).unwrap();
+            assert!(resp.from_cache);
+            assert_eq!(resp.data["slots"][0]["id"], 10199);
+        }
+        other => panic!("expected cached response, got {other:?}"),
+    }
+
+    // 4. Event("domain.character", "actionbars.changed") invalidates only actionbars cache
+    actions.clear();
+    {
+        let mut ctx = ExtensionContext {
+            uplink_mode: UplinkMode::Interactive,
+            actions: &mut actions,
+        };
+        ext.on_server_msg(
+            &ServerMsg::Event {
+                ns: "domain.character".into(),
+                name: "actionbars.changed".into(),
+                ns_id: 6,
+                topic_id: 1,
+                seq: 1,
+                lost: 0,
+                received_at_ns: 9000,
+                codec: CodecKind::MiniPack,
+                payload: minipack::encode(
+                    &MpValue::Map(vec![(
+                        MpValue::Str("reason".into()),
+                        MpValue::Str("UPDATE_BINDINGS".into()),
+                    )]),
+                    true,
+                ),
+            },
+            &mut ctx,
+        );
+    }
+    assert_eq!(ext.cache().metrics().entries, 0);
+}

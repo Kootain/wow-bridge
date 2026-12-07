@@ -222,7 +222,7 @@ fn combat_vitals_auras_casting_cooldowns_decoding() {
     let pd = glyph_mod(false, &[&["烈焰震击", "2", "<1m"]]);
     let tb = glyph_mod(true, &[]);
     let td = glyph_mod(true, &[]);
-    let auras = decode_auras(true, Some(&pb), Some(&pd), Some(&tb), Some(&td));
+    let auras = decode_auras(true, Some(&pb), Some(&pd), Some(&tb), Some(&td), None);
     assert!(auras.available);
     assert!(!auras.complete); // pd is incomplete
     assert!(auras.player_buffs.complete);
@@ -543,4 +543,259 @@ fn domain_store_ignores_unresolved_ns_and_resets_on_epoch() {
     // Verify MpValue <-> JSON roundtrip fidelity.
     let j = serde_json::json!({"a": -42, "b": [1, true, "hi", null], "c": {"k": 3.5}});
     assert_eq!(mp_to_json(&json_to_mp(&j)), j);
+}
+
+#[test]
+fn r1_combat_extensions_auras_casting_cooldowns_and_vitals() {
+    use wd_core::decoder::combat::decode_cast_event;
+
+    // R1.1: target_own_debuffs (dom_tdp) isolated from shared target_debuffs (dom_td)
+    let pb = glyph_mod(true, &[&["奥术充能", "4", "7.8s"], &["飞弹速射", "", "12s"]]);
+    let pd = glyph_mod(true, &[]);
+    let tb = glyph_mod(true, &[]);
+    let td = glyph_mod(true, &[&["火焰易伤", "5", "28s"], &["点燃", "", "3.2s"]]);
+    let tdp = glyph_mod(true, &[&["点燃", "", "3.2s"]]);
+    let auras = decode_auras(true, Some(&pb), Some(&pd), Some(&tb), Some(&td), Some(&tdp));
+    assert!(auras.available && auras.complete);
+    assert_eq!(auras.target_debuffs.entries.len(), 2);
+    assert_eq!(auras.target_own_debuffs.entries.len(), 1);
+    assert_eq!(auras.target_own_debuffs.entries[0].name, "点燃");
+    assert_eq!(auras.target_own_debuffs.entries[0].remaining_sec, Some(3.2));
+
+    // Incomplete dom_tdp marks overall auras.complete = false
+    let tdp_inc = glyph_mod(false, &[&["点燃", "", "3.2s"]]);
+    let auras_inc = decode_auras(
+        true,
+        Some(&pb),
+        Some(&pd),
+        Some(&tb),
+        Some(&td),
+        Some(&tdp_inc),
+    );
+    assert!(auras_inc.available && !auras_inc.complete);
+    assert!(auras_inc.target_own_debuffs.available && !auras_inc.target_own_debuffs.complete);
+
+    // R1.2: 10-element casting state with elapsed_ms / remaining_ms / total_cast_ms + CastEvent received_at_ns
+    let cast_arr = MpValue::Array(vec![
+        MpValue::UInt(1),
+        MpValue::UInt(30451),
+        MpValue::Str("奥术冲击".into()),
+        MpValue::UInt(10_000),
+        MpValue::UInt(11_500),
+        MpValue::UInt(0),
+        MpValue::Str("".into()),
+        MpValue::UInt(320),
+        MpValue::UInt(1180),
+        MpValue::UInt(1500),
+    ]);
+    let cast = decode_casting(&cast_arr).unwrap();
+    assert!(cast.casting && !cast.channeling);
+    assert_eq!(cast.elapsed_ms, 320);
+    assert_eq!(cast.remaining_ms, 1180);
+    assert_eq!(cast.total_cast_ms, 1500);
+    assert_eq!(cast.duration_ms(), 1500);
+
+    let cast_ev = decode_cast_event(
+        &MpValue::Map(vec![
+            (MpValue::Str("unit".into()), MpValue::Str("player".into())),
+            (MpValue::Str("kind".into()), MpValue::Str("channel_stop".into())),
+            (MpValue::Str("spell_id".into()), MpValue::UInt(12051)),
+            (MpValue::Str("spell_name".into()), MpValue::Str("唤醒".into())),
+        ]),
+        11,
+        0,
+        9_876_543_210,
+    );
+    assert_eq!(cast_ev.kind, "channel_stop");
+    assert_eq!(cast_ev.spell_id, 12051);
+    assert_eq!(cast_ev.received_at_ns, 9_876_543_210);
+
+    // R1.3: spell + item cooldowns (`i:<item_id>`)
+    let cd_mod = glyph_mod(
+        true,
+        &[
+            &["gcd", "GCD", "0.6s", ""],
+            &["10199", "火焰冲击", "0.2s", ""],
+            &["i:13937", "院长之杖", "1.5m", ""],
+            &["i:13444", "特效法力药水", "45s", ""],
+        ],
+    );
+    let cds = decode_cooldowns(true, Some(&cd_mod));
+    assert!(cds.available && cds.complete);
+    assert_eq!(cds.gcd_remaining_sec, Some(0.6));
+    assert_eq!(cds.spells.len(), 3);
+    assert_eq!(cds.spells[0].kind, "spell");
+    assert_eq!(cds.spells[0].spell_id, Some(10199));
+    assert_eq!(cds.spells[0].item_id, None);
+    assert_eq!(cds.spells[0].remaining_sec, Some(0.2));
+    assert_eq!(cds.spells[1].kind, "item");
+    assert_eq!(cds.spells[1].spell_id, None);
+    assert_eq!(cds.spells[1].item_id, Some(13937));
+    assert_eq!(cds.spells[1].remaining_sec, Some(90.0));
+    assert_eq!(cds.spells[2].kind, "item");
+    assert_eq!(cds.spells[2].item_id, Some(13444));
+    assert_eq!(cds.spells[2].remaining_sec, Some(45.0));
+
+    // R1.4: 10-element vitals_meta with shapeshift_form, secondary_power, pet status, target_name
+    let vmeta_arr = MpValue::Array(vec![
+        MpValue::UInt(1 | 4 | 16 | 64), // combat | target_exists | target_hostile | pet_exists
+        MpValue::UInt(0),               // mana
+        MpValue::UInt(12_000),
+        MpValue::UInt(15_000),
+        MpValue::UInt(1_000_000),
+        MpValue::UInt(3),               // shapeshift_form (e.g., Cat)
+        MpValue::UInt(4),               // secondary_power_type (ComboPoints)
+        MpValue::UInt(4),               // secondary_power
+        MpValue::UInt(5),               // secondary_power_max
+        MpValue::Str("训练假人".into()),
+    ]);
+    let vmeta = decode_vitals_meta(&vmeta_arr).unwrap();
+    let dom_v = glyph_mod(true, &[&["p", "11000", "12000", "9500", "15000"]]);
+    let vitals = decode_vitals(Some(&vmeta), true, Some(&dom_v));
+    assert_eq!(vitals.shapeshift_form, 3);
+    assert_eq!(vitals.secondary_power_type, 4);
+    assert_eq!(vitals.secondary_power, Some(4));
+    assert_eq!(vitals.secondary_power_max, Some(5));
+    assert!(vitals.pet_exists && !vitals.pet_dead);
+    assert_eq!(vitals.target_name, "训练假人");
+}
+
+#[test]
+fn combat_log_and_meter_decoding_dedup_and_epoch_reset() {
+    use wd_core::decoder::combat::{
+        decode_log_filter, decode_meter_reset_event, decode_meter_state, decode_meter_updated_event,
+    };
+
+    let mut store = DomainStore::new();
+
+    // 1. Apply log_filter Plan A positional array
+    let lf_arr = MpValue::Array(vec![
+        MpValue::UInt(1 | 2 | 4), // enabled | restricted | unit_icons
+        MpValue::UInt(1),         // filter_index
+        MpValue::Str("我的动作".into()),
+        MpValue::UInt(0x0511),    // source_flags
+        MpValue::UInt(0),         // dest_flags
+        MpValue::UInt(18),        // enabled_events_count
+        MpValue::UInt(0),         // dropped_in_addon
+    ]);
+    let lf_meta = decode_log_filter(&lf_arr).unwrap();
+    assert!(lf_meta.enabled && lf_meta.restricted && lf_meta.unit_icons);
+    assert_eq!(lf_meta.filter_name, "我的动作");
+    assert_eq!(lf_meta.enabled_events_count, 18);
+
+    let d_state = store.apply_state_slots(&[
+        mp_slot("domain.combat", "log_filter", &lf_arr),
+        mp_slot(
+            "domain.combat",
+            "meter",
+            &MpValue::Array(vec![
+                MpValue::UInt(1 | 2 | 4), // available | in_combat | cvar_enabled
+                MpValue::UInt(7),         // current_session_id
+                MpValue::UInt(6),         // last_completed_session_id
+                MpValue::UInt(7),         // session_count
+                MpValue::Str("衰老的黑暗犬".into()),
+            ]),
+        ),
+    ]);
+    assert!(d_state.changed.contains(CapMask::COMBAT_LOG));
+    assert!(d_state.changed.contains(CapMask::COMBAT_METER));
+    let meter = store.meter.as_ref().expect("meter state");
+    assert!(meter.available && meter.in_combat && meter.cvar_enabled);
+    assert_eq!(meter.current_session_id, 7);
+    assert_eq!(meter.last_completed_session_id, 6);
+    assert_eq!(meter.session_count, 7);
+    assert_eq!(meter.current_session_name, "衰老的黑暗犬");
+
+    // 2. Apply dom_clog glyph rows out-of-order (circular wrap) and duplicate identical lines
+    let mut mods = BTreeMap::new();
+    mods.insert(
+        "dom_clog".to_string(),
+        glyph_mod(
+            true,
+            &[
+                &["3", "你的 点燃 命中 不稳定的法力裂隙 68 火焰."],
+                &["1", "你的 炎爆术 命中 不稳定的法力裂隙 945 火焰."],
+                &["2", "你的 点燃 命中 不稳定的法力裂隙 68 火焰."],
+            ],
+        ),
+    );
+    let d_glyph = store.apply_glyph_snapshot(true, &mods);
+    assert!(d_glyph.changed.contains(CapMask::COMBAT_LOG));
+    let evs = store.drain_combat_log_events();
+    assert_eq!(evs.len(), 3);
+    assert_eq!(evs[0].seq, 1);
+    assert_eq!(evs[0].lost, 0);
+    assert_eq!(evs[1].seq, 2);
+    assert_eq!(evs[1].lost, 0);
+    assert_eq!(evs[2].seq, 3);
+    assert_eq!(evs[2].lost, 0);
+    assert_eq!(evs[1].text, evs[2].text);
+
+    // 3. Re-sending the same glyph frame emits 0 duplicates; gap 3 -> 6 reports lost = 2
+    let _ = store.apply_glyph_delta(true, &mods, &[]);
+    assert!(store.drain_combat_log_events().is_empty());
+
+    let mut delta_mods = BTreeMap::new();
+    delta_mods.insert(
+        "dom_clog".to_string(),
+        glyph_mod(
+            true,
+            &[
+                &["3", "你的 点燃 命中 不稳定的法力裂隙 68 火焰."],
+                &["6", "你的 火焰冲击 命中 衰老的黑暗犬 47 火焰."],
+            ],
+        ),
+    );
+    let _ = store.apply_glyph_delta(true, &delta_mods, &[]);
+    let evs2 = store.drain_combat_log_events();
+    assert_eq!(evs2.len(), 1);
+    assert_eq!(evs2[0].seq, 6);
+    assert_eq!(evs2[0].lost, 2);
+    assert_eq!(store.log.as_ref().unwrap().last_seq, 6);
+    assert!(store.log.as_ref().unwrap().available && store.log.as_ref().unwrap().complete);
+
+    // 4. Epoch reset clears state & resets last_seq so seq=1 after /reload is accepted
+    let d_epoch = store.on_epoch_changed();
+    assert!(d_epoch.removed.contains(CapMask::COMBAT_LOG));
+    assert!(d_epoch.removed.contains(CapMask::COMBAT_METER));
+    let mut after_reload = BTreeMap::new();
+    after_reload.insert(
+        "dom_clog".to_string(),
+        glyph_mod(true, &[&["1", "新纪元第一条"]]),
+    );
+    let _ = store.apply_glyph_snapshot(true, &after_reload);
+    let evs3 = store.drain_combat_log_events();
+    assert_eq!(evs3.len(), 1);
+    assert_eq!(evs3[0].seq, 1);
+    assert_eq!(evs3[0].lost, 0);
+
+    // 5. Legacy map decoders for meter state & events
+    let m_legacy = decode_meter_state(&MpValue::Map(vec![
+        (MpValue::Str("available".into()), MpValue::Bool(true)),
+        (MpValue::Str("current_session_id".into()), MpValue::UInt(12)),
+    ]))
+    .unwrap();
+    assert!(m_legacy.available && m_legacy.current_session_id == 12);
+
+    let upd = decode_meter_updated_event(
+        &MpValue::Map(vec![
+            (MpValue::Str("current_session_id".into()), MpValue::UInt(12)),
+            (MpValue::Str("last_completed_session_id".into()), MpValue::UInt(12)),
+            (MpValue::Str("session_count".into()), MpValue::UInt(4)),
+            (MpValue::Str("in_combat".into()), MpValue::Bool(false)),
+            (MpValue::Str("reason".into()), MpValue::Str("combat_end".into())),
+        ]),
+        9,
+        0,
+    );
+    assert_eq!(upd.current_session_id, 12);
+    assert_eq!(upd.reason, "combat_end");
+    let rst = decode_meter_reset_event(&MpValue::Map(vec![]), 10, 0);
+    assert!(rst.reset);
+
+    // 6. Selectors and read_state_value
+    assert_eq!(CapMask::from_selector("combat.log"), Some(CapMask::COMBAT_LOG));
+    assert_eq!(CapMask::from_selector("combat.meter"), Some(CapMask::COMBAT_METER));
+    assert!(store.read_state_value("combat", "log").is_ok());
+    assert!(store.read_state_value("combat", "meter").is_ok());
 }

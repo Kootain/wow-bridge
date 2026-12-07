@@ -4,6 +4,9 @@
 --   * Switching to "none" on frame N and re-binding "target" on frame N+1 (C_Timer.After(0))
 --     forces Blizzard's engine to commit an empty unit first, flushing stale buttons cleanly.
 --   * Clearing target or target death detaches to "none" and hides the container immediately.
+--   * Duration precision: native `CustomAuraContainerTemplate` `SetDurationText` renders Blizzard's
+--     built-in countdown string (typically integer seconds or 0.1s tenths under 10s depending on
+--     client build/CVar); Layer 3 may apply local shadow-clock interpolation when integer-rounded.
 local _, NS = ...
 NS = NS or {}
 
@@ -34,6 +37,7 @@ function Auras.Mount(app)
         groups = {
             { modId = "dom_tb", filter = "HELPFUL", maxRows = 8 },
             { modId = "dom_td", filter = "HARMFUL", maxRows = 12 },
+            { modId = "dom_tdp", filter = "HARMFUL|PLAYER", maxRows = 12 },
         },
     })
 

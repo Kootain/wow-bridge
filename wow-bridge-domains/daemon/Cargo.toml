@@ -14,6 +14,7 @@ license = "MIT"
 [workspace.dependencies]
 wb-types = { path = "../../wow-bridge/daemon/crates/wb-types" }
 wb-proto = { path = "../../wow-bridge/daemon/crates/wb-proto" }
+wb-input = { path = "../../wow-bridge/daemon/crates/wb-input" }
 wb-ipc = { path = "../../wow-bridge/daemon/crates/wb-ipc" }
 wb-tray = { path = "../../wow-bridge/daemon/crates/wb-tray" }
 wb-daemon = { path = "../../wow-bridge/daemon/crates/wb-daemon" }

@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::auction::AuctionStatusState;
-use crate::combat::{AurasState, CastingState, CooldownsState, VitalsState};
+use crate::combat::{
+    AurasState, CastingState, CombatLogState, CooldownsState, MeterState, VitalsState,
+};
 use crate::core::{ExternalClientInfo, HubState, WriteLockStatus};
 use crate::inventory::SummaryState;
 use crate::world::{NavState, ZoneState};
@@ -16,6 +18,8 @@ pub const CHANNEL_DOMAIN_INFO: &str = "domain.info";
 pub const CHANNEL_DOMAIN_SNAPSHOT: &str = "domain.snapshot";
 pub const CHANNEL_DOMAIN_DELTA: &str = "domain.delta";
 pub const CHANNEL_DOMAIN_EVENT: &str = "domain.event";
+pub const CHANNEL_COMBAT_DISPATCH: &str = "combat.dispatch";
+pub const CHANNEL_COMBAT_DISPATCH_RECEIPT: &str = "combat.dispatch.receipt";
 
 fn default_true() -> bool {
     true
@@ -303,6 +307,10 @@ pub struct CombatStateSection {
     pub casting: Option<CastingState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cooldowns: Option<CooldownsState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log: Option<CombatLogState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meter: Option<MeterState>,
 }
 
 impl CombatStateSection {
@@ -311,6 +319,8 @@ impl CombatStateSection {
             && self.auras.is_none()
             && self.casting.is_none()
             && self.cooldowns.is_none()
+            && self.log.is_none()
+            && self.meter.is_none()
     }
 }
 

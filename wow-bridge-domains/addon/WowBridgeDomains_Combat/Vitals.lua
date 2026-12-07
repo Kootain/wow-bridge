@@ -1,4 +1,5 @@
--- WowDomains_Combat: Capability `combat.vitals` (12.x Secret-piercing HP/Power + meta State).
+-- WowBridgeDomains_Combat: Capability `combat.vitals` (12.x Secret-piercing HP/Power + meta State).
+-- Includes P0 player/target/focus HP & Mana + P1 secondary power, shapeshift form, pet status, and target name.
 local _, NS = ...
 NS = NS or {}
 
@@ -9,9 +10,32 @@ end
 local Vitals = {}
 NS.Vitals = Vitals
 
+-- Resolve secondary class resource power type (ComboPoints=4, SoulShards=7, HolyPower=9, Chi=12, ArcaneCharges=16).
+local function detectSecondaryPowerType(Util)
+    if not UnitClass then
+        return -1
+    end
+    local ok, _, classFile = pcall(UnitClass, "player")
+    if not ok or not classFile or Util.IsSecret(classFile) then
+        return -1
+    end
+    local PT = Enum and Enum.PowerType or {}
+    if classFile == "ROGUE" or classFile == "DRUID" then
+        return PT.ComboPoints or 4
+    elseif classFile == "WARLOCK" then
+        return PT.SoulShards or 7
+    elseif classFile == "PALADIN" then
+        return PT.HolyPower or 9
+    elseif classFile == "MONK" then
+        return PT.Chi or 12
+    end
+    return -1
+end
+
 function Vitals.Mount(app)
     local Util = getUtil()
     local glyphMod = nil
+    local secondaryPowerType = detectSecondaryPowerType(Util)
 
     local function bindRow(mod, rowIdx, tag, unit)
         mod:SetFieldText(rowIdx, 1, tag)
@@ -49,7 +73,9 @@ function Vitals.Mount(app)
     })
     refreshGlyph(glyphMod)
 
-    -- Positional array: [flags_mask, power_type, player_hp_max, player_power_max, target_hp_max] (~14B)
+    -- Positional array (10 elements; indices 1..5 backward-compatible):
+    -- [flags_mask, power_type, player_hp_max, player_power_max, target_hp_max,
+    --  shapeshift_form, secondary_power_type, secondary_power, secondary_power_max, target_name]
     app:State("vitals_meta", function()
         local powerType = 0
         if UnitPowerType then
@@ -59,6 +85,7 @@ function Vitals.Mount(app)
             end
         end
         local targetExists = Util.SafeBool(UnitExists, "target")
+        local petExists = Util.SafeBool(UnitExists, "pet")
         local flags = 0
         if Util.SafeBool(InCombatLockdown) then flags = flags + 1 end
         if Util.SafeBool(UnitIsDeadOrGhost, "player") then flags = flags + 2 end
@@ -66,12 +93,35 @@ function Vitals.Mount(app)
         if targetExists and Util.SafeBool(UnitIsDeadOrGhost, "target") then flags = flags + 8 end
         if targetExists and Util.SafeBool(UnitCanAttack, "player", "target") then flags = flags + 16 end
         if Util.SafeBool(UnitExists, "focus") then flags = flags + 32 end
+        if petExists then flags = flags + 64 end
+        if petExists and Util.SafeBool(UnitIsDeadOrGhost, "pet") then flags = flags + 128 end
+
+        local form = GetShapeshiftForm and Util.SafeNum(GetShapeshiftForm) or 0
+        local secCur = -1
+        local secMax = -1
+        if secondaryPowerType >= 0 then
+            local sm = Util.SafeNumOrNil(UnitPowerMax, "player", secondaryPowerType)
+            if sm ~= nil and sm > 0 then
+                secMax = sm
+                local sc = Util.SafeNumOrNil(UnitPower, "player", secondaryPowerType)
+                if sc ~= nil then
+                    secCur = sc
+                end
+            end
+        end
+        local targetName = targetExists and string.sub(Util.SafeStr(UnitName, "target"), 1, 48) or ""
+
         return {
             flags,
             powerType,
             Util.SafeNum(UnitHealthMax, "player"),
             Util.SafeNum(UnitPowerMax, "player"),
             targetExists and Util.SafeNum(UnitHealthMax, "target") or 0,
+            form,
+            secondaryPowerType,
+            secCur,
+            secMax,
+            targetName,
         }
     end)
 
@@ -82,6 +132,8 @@ function Vitals.Mount(app)
         "UNIT_POWER_UPDATE",
         "UNIT_MAXPOWER",
         "UNIT_DISPLAYPOWER",
+        "UPDATE_SHAPESHIFT_FORM",
+        "UNIT_PET",
         "PLAYER_TARGET_CHANGED",
         "PLAYER_FOCUS_CHANGED",
         "PLAYER_REGEN_DISABLED",

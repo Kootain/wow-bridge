@@ -16,6 +16,8 @@ WowDomains.RegisterApp({
         "combat.casting",
         "combat.cooldowns",
         "combat.events",
+        "combat.log",
+        "combat.meter",
         "world.zone",
         "world.nav",
         "inventory.summary",

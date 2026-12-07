@@ -12,17 +12,20 @@ use wb_types::input::UplinkMode;
 use wb_types::ipc::{ClientLifecycleEvent, QueryItemReq, ServerMsg};
 use wb_types::proto::{CodecKind, ResponseStatus};
 use wd_types::{
-    DomainActionRequest, DomainError, DomainErrorCode, DomainEventEnvelope, DomainGetRequest,
-    DomainGetResponse, DomainInfoResponse, DomainSessionRequest, DomainSessionResponse,
-    SessionOp, SubscribeRequest, SubscribeResponse, UnsubscribeRequest, UnsubscribeResponse,
-    CHANNEL_DOMAIN_ACTION, CHANNEL_DOMAIN_GET, CHANNEL_DOMAIN_INFO, CHANNEL_DOMAIN_SESSION,
-    CHANNEL_DOMAIN_SUBSCRIBE, CHANNEL_DOMAIN_UNSUBSCRIBE,
+    CombatDispatchAck, CombatDispatchRequest, DispatchOutcome, DomainActionRequest, DomainError,
+    DomainErrorCode, DomainEventEnvelope, DomainGetRequest, DomainGetResponse, DomainInfoResponse,
+    DomainSessionRequest, DomainSessionResponse, SessionOp, SubscribeRequest, SubscribeResponse,
+    UnsubscribeRequest, UnsubscribeResponse, CHANNEL_COMBAT_DISPATCH, CHANNEL_DOMAIN_ACTION,
+    CHANNEL_DOMAIN_GET, CHANNEL_DOMAIN_INFO, CHANNEL_DOMAIN_SESSION, CHANNEL_DOMAIN_SUBSCRIBE,
+    CHANNEL_DOMAIN_UNSUBSCRIBE,
 };
 
 use crate::cache::{build_cache_key, default_ttl_ms, QueryWaiter, SharedQueryCache};
 use crate::clients::ClientTracker;
+use crate::combat_dispatch::CombatDispatcher;
 use crate::decoder::combat::{
-    decode_cast_event, decode_combat_state_event, decode_encounter_event, decode_player_dead_event,
+    decode_cast_event, decode_combat_state_event, decode_encounter_event, decode_meter_reset_event,
+    decode_meter_updated_event, decode_player_dead_event,
 };
 use crate::decoder::core::decode_app_changed_event;
 use crate::decoder::inventory::{
@@ -38,10 +41,12 @@ pub struct WowDomainsExtension {
     store: DomainStore,
     cache: SharedQueryCache,
     arbiter: WriteArbiter,
+    dispatcher: CombatDispatcher,
     subs: SubscriptionManager,
     clients: ClientTracker,
     next_local_req_id: u64,
     query_interactive_refs: HashSet<u64>,
+    query_actionbars_reqs: HashSet<u64>,
 }
 
 impl Default for WowDomainsExtension {
@@ -56,10 +61,12 @@ impl WowDomainsExtension {
             store: DomainStore::new(),
             cache: SharedQueryCache::new(),
             arbiter: WriteArbiter::new(),
+            dispatcher: CombatDispatcher::new(),
             subs: SubscriptionManager::new(),
             clients: ClientTracker::new(),
             next_local_req_id: 1,
             query_interactive_refs: HashSet::new(),
+            query_actionbars_reqs: HashSet::new(),
         }
     }
 
@@ -73,6 +80,14 @@ impl WowDomainsExtension {
 
     pub fn arbiter(&self) -> &WriteArbiter {
         &self.arbiter
+    }
+
+    pub fn dispatcher(&self) -> &CombatDispatcher {
+        &self.dispatcher
+    }
+
+    pub fn dispatcher_mut(&mut self) -> &mut CombatDispatcher {
+        &mut self.dispatcher
     }
 
     fn alloc_local_req_id(&mut self) -> u64 {
@@ -335,6 +350,9 @@ impl WowDomainsExtension {
                 .acquire_internal_ref(ctx.uplink_mode, ctx.actions);
             self.query_interactive_refs.insert(local_req_id);
         }
+        if req.domain == "character" && req.method == "actionbars.snapshot" {
+            self.query_actionbars_reqs.insert(local_req_id);
+        }
 
         let params_bytes = minipack::encode(&json_to_mp(&req.params), true);
         self.cache
@@ -495,6 +513,15 @@ impl WowDomainsExtension {
             }
             SessionOp::ReleaseInteractive => {
                 self.arbiter.release_session_lease(client_id, ctx.actions);
+                if self.arbiter.client_lease_count(client_id) == 0 {
+                    let _ = self.dispatcher.abort_client(
+                        client_id,
+                        DispatchOutcome::AbortedSafety,
+                        "INTERACTIVE_LEASE_RELEASED",
+                        self.store.rev(),
+                        ctx.actions,
+                    );
+                }
             }
         }
 
@@ -506,6 +533,96 @@ impl WowDomainsExtension {
         };
         send_ok(actions_from_ctx(ctx), client_id, client_req_id, &resp);
         self.sync_runtime_core_state(now, ctx.actions);
+    }
+
+    fn handle_combat_dispatch(
+        &mut self,
+        client_id: u64,
+        client_req_id: u64,
+        payload: &[u8],
+        ctx: &mut ExtensionContext<'_>,
+        now: Instant,
+    ) {
+        let req: CombatDispatchRequest = match rmp_serde::from_slice(payload) {
+            Ok(r) => r,
+            Err(e) => {
+                send_err(
+                    ctx.actions,
+                    client_id,
+                    client_req_id,
+                    DomainErrorCode::InvalidParams,
+                    format!("invalid combat.dispatch payload: {e}"),
+                );
+                return;
+            }
+        };
+
+        match req {
+            CombatDispatchRequest::Configure { policy, actionbars } => {
+                self.dispatcher.configure(policy, actionbars);
+                let status = self.dispatcher.status();
+                send_ok(ctx.actions, client_id, client_req_id, &status);
+            }
+            CombatDispatchRequest::UpdateActionbars { slots } => {
+                self.dispatcher.set_actionbars(slots);
+                let status = self.dispatcher.status();
+                send_ok(ctx.actions, client_id, client_req_id, &status);
+            }
+            CombatDispatchRequest::Submit { intent } => {
+                let mut next_id = self.next_local_req_id;
+                let mut post_actions = Vec::new();
+                let has_lease = self.arbiter.client_lease_count(client_id) > 0;
+                let ack = self.dispatcher.submit(
+                    client_id,
+                    intent,
+                    &self.store,
+                    now,
+                    ctx.uplink_mode,
+                    has_lease,
+                    self.arbiter.is_busy(),
+                    &mut || {
+                        let id = next_id;
+                        next_id = next_id.wrapping_add(1).max(1);
+                        id
+                    },
+                    &mut post_actions,
+                );
+                self.next_local_req_id = next_id;
+                send_ok(ctx.actions, client_id, client_req_id, &ack);
+                ctx.actions.extend(post_actions);
+            }
+            CombatDispatchRequest::Cancel { intent_id } => {
+                let mut post_actions = Vec::new();
+                let ack = self
+                    .dispatcher
+                    .cancel(client_id, intent_id, self.store.rev(), &mut post_actions);
+                send_ok(ctx.actions, client_id, client_req_id, &ack);
+                ctx.actions.extend(post_actions);
+            }
+            CombatDispatchRequest::AbortAll => {
+                let mut post_actions = Vec::new();
+                let aborted = self.dispatcher.abort_client(
+                    client_id,
+                    DispatchOutcome::Canceled,
+                    "CLIENT_ABORT_ALL",
+                    self.store.rev(),
+                    &mut post_actions,
+                );
+                let ack = CombatDispatchAck {
+                    ok: true,
+                    accepted: true,
+                    intent_id: None,
+                    detail: Some(format!("aborted {aborted} intent(s)")),
+                    receipt: None,
+                };
+                send_ok(ctx.actions, client_id, client_req_id, &ack);
+                ctx.actions.extend(post_actions);
+            }
+            CombatDispatchRequest::Status => {
+                let status = self.dispatcher.status();
+                send_ok(ctx.actions, client_id, client_req_id, &status);
+            }
+        }
     }
 
     fn handle_info(
@@ -546,6 +663,8 @@ impl WowDomainsExtension {
         received_at_ns: u64,
         codec: CodecKind,
         payload: &[u8],
+        uplink_mode: UplinkMode,
+        now: Instant,
         actions: &mut Vec<ExtensionAction>,
     ) {
         if !ns.starts_with("domain.") {
@@ -557,6 +676,7 @@ impl WowDomainsExtension {
             MpValue::Null
         };
 
+        let mut cast_event_for_dispatch = None;
         let env: Option<DomainEventEnvelope> = match (ns, name) {
             ("domain.core", "app.changed") => {
                 self.cache.invalidate_core_registry();
@@ -572,7 +692,8 @@ impl WowDomainsExtension {
                 })
             }
             ("domain.combat", "cast") => {
-                let ev = decode_cast_event(&val, seq, lost);
+                let ev = decode_cast_event(&val, seq, lost, received_at_ns);
+                cast_event_for_dispatch = Some(ev.clone());
                 Some(DomainEventEnvelope {
                     event: "combat.cast".into(),
                     domain: "combat".into(),
@@ -584,6 +705,7 @@ impl WowDomainsExtension {
                 })
             }
             ("domain.combat", "combat.state") => {
+                self.cache.invalidate_combat_meter();
                 let ev = decode_combat_state_event(&val, seq, lost);
                 Some(DomainEventEnvelope {
                     event: "combat.state".into(),
@@ -613,6 +735,32 @@ impl WowDomainsExtension {
                     event: "combat.player_dead".into(),
                     domain: "combat".into(),
                     capability: "events".into(),
+                    seq,
+                    lost,
+                    received_at_ns,
+                    data: serde_json::to_value(ev).unwrap_or(Value::Null),
+                })
+            }
+            ("domain.combat", "meter.updated") => {
+                self.cache.invalidate_combat_meter();
+                let ev = decode_meter_updated_event(&val, seq, lost);
+                Some(DomainEventEnvelope {
+                    event: "combat.meter_updated".into(),
+                    domain: "combat".into(),
+                    capability: "meter".into(),
+                    seq,
+                    lost,
+                    received_at_ns,
+                    data: serde_json::to_value(ev).unwrap_or(Value::Null),
+                })
+            }
+            ("domain.combat", "meter.reset") => {
+                self.cache.invalidate_combat_meter();
+                let ev = decode_meter_reset_event(&val, seq, lost);
+                Some(DomainEventEnvelope {
+                    event: "combat.meter_reset".into(),
+                    domain: "combat".into(),
+                    capability: "meter".into(),
                     seq,
                     lost,
                     received_at_ns,
@@ -692,12 +840,66 @@ impl WowDomainsExtension {
                 received_at_ns,
                 data: mp_to_json(&val),
             }),
+            ("domain.character", "profile.changed") => {
+                self.cache.invalidate_character(Some("profile"));
+                Some(DomainEventEnvelope {
+                    event: "character.profile_changed".into(),
+                    domain: "character".into(),
+                    capability: "profile".into(),
+                    seq,
+                    lost,
+                    received_at_ns,
+                    data: mp_to_json(&val),
+                })
+            }
+            ("domain.character", "spellbook.changed") => {
+                self.cache.invalidate_character(Some("spellbook"));
+                Some(DomainEventEnvelope {
+                    event: "character.spellbook_changed".into(),
+                    domain: "character".into(),
+                    capability: "spellbook".into(),
+                    seq,
+                    lost,
+                    received_at_ns,
+                    data: mp_to_json(&val),
+                })
+            }
+            ("domain.character", "actionbars.changed") => {
+                self.cache.invalidate_character(Some("actionbars"));
+                Some(DomainEventEnvelope {
+                    event: "character.actionbars_changed".into(),
+                    domain: "character".into(),
+                    capability: "actionbars".into(),
+                    seq,
+                    lost,
+                    received_at_ns,
+                    data: mp_to_json(&val),
+                })
+            }
             _ => None,
         };
 
         if let Some(envelope) = env {
             self.subs
                 .publish_event(&envelope, self.store.rev(), actions);
+        }
+
+        if let Some(ev) = cast_event_for_dispatch {
+            let mut next_id = self.next_local_req_id;
+            self.dispatcher.on_cast_event(
+                &ev,
+                &self.store,
+                now,
+                uplink_mode,
+                self.arbiter.is_busy(),
+                &mut || {
+                    let id = next_id;
+                    next_id = next_id.wrapping_add(1).max(1);
+                    id
+                },
+                actions,
+            );
+            self.next_local_req_id = next_id;
         }
     }
 }
@@ -712,6 +914,13 @@ impl DaemonExtension for WowDomainsExtension {
         let now = Instant::now();
         let _delta = self.store.on_epoch_changed();
         self.cache.invalidate_all();
+        self.query_actionbars_reqs.clear();
+        self.dispatcher.abort_all(
+            DispatchOutcome::AbortedSafety,
+            "WoW session reloaded (epoch changed)",
+            self.store.rev(),
+            ctx.actions,
+        );
 
         // Fail any pending in-flight query waiters immediately on /reload.
         for waiters in self.cache.drain_inflight() {
@@ -740,7 +949,12 @@ impl DaemonExtension for WowDomainsExtension {
             ServerMsg::Manifest { epoch_id, .. } => {
                 self.store.set_epoch_id(u64::from(*epoch_id));
             }
-            ServerMsg::StateFrame { slots, .. } => {
+            ServerMsg::StateFrame {
+                chat_open,
+                cmd_box_open,
+                slots,
+                ..
+            } => {
                 let delta = self.store.apply_state_slots(slots);
                 if delta.registry_changed {
                     self.cache.invalidate_core_registry();
@@ -749,6 +963,27 @@ impl DaemonExtension for WowDomainsExtension {
                     self.subs
                         .publish_delta(delta, &self.store, now, ctx.actions);
                 }
+                self.dispatcher.on_safety_signal(
+                    Some(*chat_open || *cmd_box_open),
+                    None,
+                    self.store.rev(),
+                    ctx.actions,
+                );
+                let mut next_id = self.next_local_req_id;
+                self.dispatcher.on_store_updated(
+                    &self.store,
+                    delta,
+                    now,
+                    ctx.uplink_mode,
+                    self.arbiter.is_busy(),
+                    &mut || {
+                        let id = next_id;
+                        next_id = next_id.wrapping_add(1).max(1);
+                        id
+                    },
+                    ctx.actions,
+                );
+                self.next_local_req_id = next_id;
             }
             ServerMsg::Stream {
                 ns,
@@ -774,6 +1009,34 @@ impl DaemonExtension for WowDomainsExtension {
                     self.subs
                         .publish_delta(delta, &self.store, now, ctx.actions);
                 }
+                for entry in self.store.drain_combat_log_events() {
+                    let envelope = DomainEventEnvelope {
+                        event: "combat.log".into(),
+                        domain: "combat".into(),
+                        capability: "log".into(),
+                        seq: (entry.seq & 0xFFFF) as u16,
+                        lost: entry.lost.min(u32::from(u16::MAX)) as u16,
+                        received_at_ns: entry.received_at_ns,
+                        data: serde_json::to_value(&entry).unwrap_or(Value::Null),
+                    };
+                    self.subs
+                        .publish_event(&envelope, self.store.rev(), ctx.actions);
+                }
+                let mut next_id = self.next_local_req_id;
+                self.dispatcher.on_store_updated(
+                    &self.store,
+                    delta,
+                    now,
+                    ctx.uplink_mode,
+                    self.arbiter.is_busy(),
+                    &mut || {
+                        let id = next_id;
+                        next_id = next_id.wrapping_add(1).max(1);
+                        id
+                    },
+                    ctx.actions,
+                );
+                self.next_local_req_id = next_id;
             }
             ServerMsg::GlyphDelta {
                 available,
@@ -786,6 +1049,34 @@ impl DaemonExtension for WowDomainsExtension {
                     self.subs
                         .publish_delta(delta, &self.store, now, ctx.actions);
                 }
+                for entry in self.store.drain_combat_log_events() {
+                    let envelope = DomainEventEnvelope {
+                        event: "combat.log".into(),
+                        domain: "combat".into(),
+                        capability: "log".into(),
+                        seq: (entry.seq & 0xFFFF) as u16,
+                        lost: entry.lost.min(u32::from(u16::MAX)) as u16,
+                        received_at_ns: entry.received_at_ns,
+                        data: serde_json::to_value(&entry).unwrap_or(Value::Null),
+                    };
+                    self.subs
+                        .publish_event(&envelope, self.store.rev(), ctx.actions);
+                }
+                let mut next_id = self.next_local_req_id;
+                self.dispatcher.on_store_updated(
+                    &self.store,
+                    delta,
+                    now,
+                    ctx.uplink_mode,
+                    self.arbiter.is_busy(),
+                    &mut || {
+                        let id = next_id;
+                        next_id = next_id.wrapping_add(1).max(1);
+                        id
+                    },
+                    ctx.actions,
+                );
+                self.next_local_req_id = next_id;
             }
             ServerMsg::Event {
                 ns,
@@ -805,8 +1096,26 @@ impl DaemonExtension for WowDomainsExtension {
                     *received_at_ns,
                     *codec,
                     payload,
+                    ctx.uplink_mode,
+                    now,
                     ctx.actions,
                 );
+            }
+            ServerMsg::Status(status) => {
+                self.dispatcher.on_safety_signal(
+                    None,
+                    Some(status.foreground_ok),
+                    self.store.rev(),
+                    ctx.actions,
+                );
+                if status.uplink_mode == UplinkMode::ReadOnly {
+                    self.dispatcher.abort_all(
+                        DispatchOutcome::AbortedSafety,
+                        "UPLINK_READONLY",
+                        self.store.rev(),
+                        ctx.actions,
+                    );
+                }
             }
             _ => {}
         }
@@ -840,6 +1149,9 @@ impl DaemonExtension for WowDomainsExtension {
             CHANNEL_DOMAIN_INFO => {
                 self.handle_info(client_id, client_req_id, ctx);
             }
+            CHANNEL_COMBAT_DISPATCH => {
+                self.handle_combat_dispatch(client_id, client_req_id, payload, ctx, now);
+            }
             _ => {
                 send_err(
                     ctx.actions,
@@ -862,6 +1174,7 @@ impl DaemonExtension for WowDomainsExtension {
                 ..
             } => {
                 let had_ref = self.query_interactive_refs.remove(&local_req_id);
+                let is_actionbars = self.query_actionbars_reqs.remove(&local_req_id);
                 if self.cache.contains_inflight(local_req_id) {
                     let first = results.into_iter().next();
                     match first {
@@ -873,6 +1186,12 @@ impl DaemonExtension for WowDomainsExtension {
                             } else {
                                 Value::Null
                             };
+                            if is_actionbars
+                                || (item.ns == "domain.character"
+                                    && item.method.contains("actionbars"))
+                            {
+                                self.dispatcher.update_actionbars_from_json(&data);
+                            }
                             if let Some((waiters, _)) =
                                 self.cache.complete_inflight(local_req_id, Some(data.clone()), now)
                             {
@@ -989,6 +1308,30 @@ impl DaemonExtension for WowDomainsExtension {
                     self.sync_runtime_core_state(now, ctx.actions);
                 }
             }
+            ServerMsg::PressKeyResult {
+                client_req_id: local_req_id,
+                status,
+                error,
+                ..
+            } => {
+                let mut next_id = self.next_local_req_id;
+                let _ = self.dispatcher.on_press_key_result(
+                    local_req_id,
+                    status,
+                    error,
+                    &self.store,
+                    now,
+                    ctx.uplink_mode,
+                    self.arbiter.is_busy(),
+                    &mut || {
+                        let id = next_id;
+                        next_id = next_id.wrapping_add(1).max(1);
+                        id
+                    },
+                    ctx.actions,
+                );
+                self.next_local_req_id = next_id;
+            }
             _ => {}
         }
     }
@@ -1010,6 +1353,8 @@ impl DaemonExtension for WowDomainsExtension {
                 debug!(client_id, "external client disconnected; running full cleanup");
                 self.subs.remove_client(client_id);
                 self.cache.remove_client(client_id);
+                self.dispatcher
+                    .on_client_disconnected(client_id, self.store.rev(), ctx.actions);
                 let _ = self.arbiter.on_client_disconnected(client_id, ctx.actions);
                 let apps_to_stop = self.clients.on_disconnected(client_id);
 
@@ -1060,6 +1405,12 @@ impl DaemonExtension for WowDomainsExtension {
         if mode == UplinkMode::ReadOnly {
             warn!("uplink mode reverted to ReadOnly; aborting auto-interactive writes & resetting leases");
             self.query_interactive_refs.clear();
+            self.dispatcher.abort_all(
+                DispatchOutcome::AbortedSafety,
+                "UPLINK_READONLY",
+                self.store.rev(),
+                ctx.actions,
+            );
         }
         if self.arbiter.on_uplink_mode_changed(mode, ctx.actions) {
             self.sync_runtime_core_state(now, ctx.actions);
@@ -1084,6 +1435,20 @@ impl DaemonExtension for WowDomainsExtension {
         if lock_changed {
             self.sync_runtime_core_state(now, ctx.actions);
         }
+        let mut next_id = self.next_local_req_id;
+        self.dispatcher.on_tick(
+            &self.store,
+            now,
+            ctx.uplink_mode,
+            self.arbiter.is_busy(),
+            &mut || {
+                let id = next_id;
+                next_id = next_id.wrapping_add(1).max(1);
+                id
+            },
+            ctx.actions,
+        );
+        self.next_local_req_id = next_id;
         self.subs.flush_due(&self.store, now, ctx.actions);
     }
 }

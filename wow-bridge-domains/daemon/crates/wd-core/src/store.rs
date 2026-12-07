@@ -9,14 +9,17 @@ use wb_types::ipc::{GlyphModuleState, StateSlotEntry};
 use wb_types::proto::CodecKind;
 use wd_types::{
     AppSummary, AuctionStateSection, AuctionStatusState, AurasState, CastingState,
-    CombatStateSection, CooldownsState, CoreStateSection, DomainError, DomainErrorCode,
-    DomainStatePayload, ExternalClientInfo, HubState, InventoryStateSection, NavState,
-    SummaryState, VitalsState, WorldStateSection, WriteLockStatus, ZoneState,
+    CombatLogEntryEvent, CombatLogState, CombatStateSection, CooldownsState, CoreStateSection,
+    DomainError, DomainErrorCode, DomainStatePayload, ExternalClientInfo, HubState,
+    InventoryStateSection, MeterState, NavState, SummaryState, VitalsState, WorldStateSection,
+    WriteLockStatus, ZoneState,
 };
 
 use crate::decoder::auction::decode_auction_status;
 use crate::decoder::combat::{
-    decode_auras, decode_casting, decode_cooldowns, decode_vitals, decode_vitals_meta, VitalsMeta,
+    decode_auras, decode_casting, decode_combat_log_state, decode_cooldowns, decode_log_filter,
+    decode_meter_state, decode_vitals, decode_vitals_meta, extract_combat_log_entries,
+    LogFilterMeta, VitalsMeta,
 };
 use crate::decoder::core::{
     decode_apps_map, decode_hub_base, decode_legacy_caps, decode_registry_stream, merge_hub_state,
@@ -42,6 +45,8 @@ impl CapMask {
     pub const WORLD_NAV: Self = Self(1 << 8);
     pub const INVENTORY_SUMMARY: Self = Self(1 << 9);
     pub const AUCTION_STATUS: Self = Self(1 << 10);
+    pub const COMBAT_LOG: Self = Self(1 << 11);
+    pub const COMBAT_METER: Self = Self(1 << 12);
 
     pub const CORE_ALL: Self = Self(
         Self::CORE_HUB.0 | Self::CORE_EXTERNAL_CLIENTS.0 | Self::CORE_WRITE_LOCK.0,
@@ -50,7 +55,9 @@ impl CapMask {
         Self::COMBAT_VITALS.0
             | Self::COMBAT_AURAS.0
             | Self::COMBAT_CASTING.0
-            | Self::COMBAT_COOLDOWNS.0,
+            | Self::COMBAT_COOLDOWNS.0
+            | Self::COMBAT_LOG.0
+            | Self::COMBAT_METER.0,
     );
     pub const WORLD_ALL: Self = Self(Self::WORLD_ZONE.0 | Self::WORLD_NAV.0);
     pub const INVENTORY_ALL: Self = Self(Self::INVENTORY_SUMMARY.0);
@@ -108,7 +115,12 @@ impl CapMask {
             "combat.auras" => Some(Self::COMBAT_AURAS),
             "combat.casting" => Some(Self::COMBAT_CASTING),
             "combat.cooldowns" => Some(Self::COMBAT_COOLDOWNS),
-            "combat.events" => Some(Self::EMPTY),
+            "combat.log" => Some(Self::COMBAT_LOG),
+            "combat.meter" => Some(Self::COMBAT_METER),
+            "combat.events" | "combat.dispatch" => Some(Self::EMPTY),
+            "character" | "character.profile" | "character.spellbook" | "character.actionbars" => {
+                Some(Self::EMPTY)
+            }
             "world" => Some(Self::WORLD_ALL),
             "world.zone" => Some(Self::WORLD_ZONE),
             "world.nav" => Some(Self::WORLD_NAV),
@@ -132,6 +144,8 @@ impl CapMask {
             (CapMask::COMBAT_AURAS, "combat.auras"),
             (CapMask::COMBAT_CASTING, "combat.casting"),
             (CapMask::COMBAT_COOLDOWNS, "combat.cooldowns"),
+            (CapMask::COMBAT_LOG, "combat.log"),
+            (CapMask::COMBAT_METER, "combat.meter"),
             (CapMask::WORLD_ZONE, "world.zone"),
             (CapMask::WORLD_NAV, "world.nav"),
             (CapMask::INVENTORY_SUMMARY, "inventory.summary"),
@@ -189,6 +203,9 @@ pub struct DomainStore {
 
     // Composite inputs for Glyph-backed combat capabilities
     vitals_meta: Option<VitalsMeta>,
+    log_filter: Option<LogFilterMeta>,
+    combat_log_last_seq: u64,
+    pending_combat_log_events: Vec<CombatLogEntryEvent>,
     glyph_available: bool,
     glyph_modules: BTreeMap<String, GlyphModuleState>,
 
@@ -200,6 +217,8 @@ pub struct DomainStore {
     pub auras: Option<AurasState>,
     pub casting: Option<CastingState>,
     pub cooldowns: Option<CooldownsState>,
+    pub log: Option<CombatLogState>,
+    pub meter: Option<MeterState>,
     pub zone: Option<ZoneState>,
     pub nav: Option<NavState>,
     pub summary: Option<SummaryState>,
@@ -251,6 +270,12 @@ impl DomainStore {
         if self.cooldowns.take().is_some() {
             removed.insert(CapMask::COMBAT_COOLDOWNS);
         }
+        if self.log.take().is_some() {
+            removed.insert(CapMask::COMBAT_LOG);
+        }
+        if self.meter.take().is_some() {
+            removed.insert(CapMask::COMBAT_METER);
+        }
         if self.zone.take().is_some() {
             removed.insert(CapMask::WORLD_ZONE);
         }
@@ -269,6 +294,9 @@ impl DomainStore {
         self.legacy_caps = None;
         self.legacy_apps = None;
         self.vitals_meta = None;
+        self.log_filter = None;
+        self.combat_log_last_seq = 0;
+        self.pending_combat_log_events.clear();
         self.glyph_available = false;
         self.glyph_modules.clear();
 
@@ -287,6 +315,7 @@ impl DomainStore {
         let mut delta = StoreDelta::default();
         let mut recompute_hub = false;
         let mut recompute_vitals = false;
+        let mut recompute_log = false;
 
         for slot in slots {
             // Safely ignore unresolved numeric namespaces before Manifest arrives.
@@ -338,6 +367,22 @@ impl DomainStore {
                         }
                     }
                 }
+                ("domain.combat", "log_filter") => {
+                    if let Some(meta) = decode_log_filter(&val) {
+                        if self.log_filter.as_ref() != Some(&meta) {
+                            self.log_filter = Some(meta);
+                            recompute_log = true;
+                        }
+                    }
+                }
+                ("domain.combat", "meter") => {
+                    if let Some(next) = decode_meter_state(&val) {
+                        if self.meter.as_ref() != Some(&next) {
+                            self.meter = Some(next);
+                            delta.changed.insert(CapMask::COMBAT_METER);
+                        }
+                    }
+                }
                 ("domain.world", "zone") => {
                     if let Some(next) = decode_zone(&val) {
                         if self.zone.as_ref() != Some(&next) {
@@ -379,6 +424,9 @@ impl DomainStore {
         }
         if recompute_vitals && self.recompute_vitals() {
             delta.changed.insert(CapMask::COMBAT_VITALS);
+        }
+        if recompute_log && self.recompute_log_state() {
+            delta.changed.insert(CapMask::COMBAT_LOG);
         }
 
         if !delta.is_empty() {
@@ -472,6 +520,30 @@ impl DomainStore {
         }
     }
 
+    /// Drain newly decoded ordered combat log entries produced by recent glyph updates.
+    pub fn drain_combat_log_events(&mut self) -> Vec<CombatLogEntryEvent> {
+        std::mem::take(&mut self.pending_combat_log_events)
+    }
+
+    fn recompute_log_state(&mut self) -> bool {
+        let mod_clog = self.glyph_modules.get("dom_clog");
+        if self.log_filter.is_none() && mod_clog.is_none() && self.log.is_none() {
+            return false;
+        }
+        let next = Some(decode_combat_log_state(
+            self.log_filter.as_ref(),
+            self.glyph_available,
+            mod_clog,
+            self.combat_log_last_seq,
+        ));
+        if self.log != next {
+            self.log = next;
+            true
+        } else {
+            false
+        }
+    }
+
     fn recompute_glyph_backed(&mut self) -> StoreDelta {
         let mut delta = StoreDelta::default();
 
@@ -479,7 +551,7 @@ impl DomainStore {
             delta.changed.insert(CapMask::COMBAT_VITALS);
         }
 
-        let has_any_aura_mod = ["dom_pb", "dom_pd", "dom_tb", "dom_td"]
+        let has_any_aura_mod = ["dom_pb", "dom_pd", "dom_tb", "dom_td", "dom_tdp"]
             .iter()
             .any(|k| self.glyph_modules.contains_key(*k));
         if has_any_aura_mod || self.auras.is_some() {
@@ -489,6 +561,7 @@ impl DomainStore {
                 self.glyph_modules.get("dom_pd"),
                 self.glyph_modules.get("dom_tb"),
                 self.glyph_modules.get("dom_td"),
+                self.glyph_modules.get("dom_tdp"),
             ));
             if self.auras != next_auras {
                 self.auras = next_auras;
@@ -503,6 +576,22 @@ impl DomainStore {
                 self.cooldowns = next_cd;
                 delta.changed.insert(CapMask::COMBAT_COOLDOWNS);
             }
+        }
+
+        let mod_clog = self.glyph_modules.get("dom_clog");
+        if mod_clog.is_some() {
+            let entries = extract_combat_log_entries(
+                self.glyph_available,
+                mod_clog,
+                &mut self.combat_log_last_seq,
+                now_unix_ns(),
+            );
+            if !entries.is_empty() {
+                self.pending_combat_log_events.extend(entries);
+            }
+        }
+        if self.recompute_log_state() {
+            delta.changed.insert(CapMask::COMBAT_LOG);
         }
 
         if !delta.is_empty() {
@@ -591,6 +680,14 @@ impl DomainStore {
                 .contains(CapMask::COMBAT_COOLDOWNS)
                 .then(|| self.cooldowns.clone())
                 .flatten(),
+            log: include
+                .contains(CapMask::COMBAT_LOG)
+                .then(|| self.log.clone())
+                .flatten(),
+            meter: include
+                .contains(CapMask::COMBAT_METER)
+                .then(|| self.meter.clone())
+                .flatten(),
         };
 
         let world_sec = WorldStateSection {
@@ -644,6 +741,8 @@ impl DomainStore {
             ("combat", "auras") => to_val(serde_json::to_value(&self.auras)),
             ("combat", "casting") => to_val(serde_json::to_value(&self.casting)),
             ("combat", "cooldowns") => to_val(serde_json::to_value(&self.cooldowns)),
+            ("combat", "log") => to_val(serde_json::to_value(&self.log)),
+            ("combat", "meter") => to_val(serde_json::to_value(&self.meter)),
             ("world", "zone") => to_val(serde_json::to_value(&self.zone)),
             ("world", "nav") => to_val(serde_json::to_value(&self.nav)),
             ("inventory", "summary") => to_val(serde_json::to_value(&self.summary)),

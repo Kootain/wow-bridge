@@ -61,6 +61,14 @@ pub fn default_ttl_ms(domain: &str, method: &str) -> u64 {
         ("inventory", "bank.snapshot") => 30_000,
         ("inventory", "equipment.snapshot") => 60_000,
         ("inventory", "currencies.list") => 15_000,
+        ("character", "profile.snapshot") => 60_000,
+        ("character", "spellbook.snapshot") => 60_000,
+        ("character", "spell.resolve_names") => 300_000,
+        ("character", "actionbars.snapshot") => 30_000,
+        ("combat", "meter.sessions") => 1_000,
+        ("combat", "meter.session") => 5_000,
+        ("combat", "meter.source") => 5_000,
+        ("combat", "meter.summary") => 5_000,
         _ => 5_000,
     }
 }
@@ -213,6 +221,20 @@ impl SharedQueryCache {
         self.invalidations += removed.max(1);
     }
 
+    /// Invalidate `character` snapshots triggered by `profile.changed`, `spellbook.changed`,
+    /// or `actionbars.changed`.
+    pub fn invalidate_character(&mut self, scope: Option<&str>) {
+        let before = self.entries.len();
+        self.entries.retain(|k, _| match scope {
+            Some("profile") => !k.starts_with("character:profile.snapshot"),
+            Some("spellbook") => !k.starts_with("character:spellbook.snapshot"),
+            Some("actionbars") => !k.starts_with("character:actionbars.snapshot"),
+            _ => !k.starts_with("character:"),
+        });
+        let removed = before.saturating_sub(self.entries.len()) as u64;
+        self.invalidations += removed.max(1);
+    }
+
     /// Invalidate `core:apps.list` and `core:domains.catalog`.
     pub fn invalidate_core_registry(&mut self) {
         let mut removed = 0u64;
@@ -223,6 +245,17 @@ impl SharedQueryCache {
             removed += 1;
         }
         self.invalidations += removed;
+    }
+
+    /// Invalidate `combat:meter.*` snapshots when combat transitions or meter resets/updates.
+    pub fn invalidate_combat_meter(&mut self) {
+        let before = self.entries.len();
+        self.entries
+            .retain(|k, _| !k.starts_with("combat:meter."));
+        let removed = before.saturating_sub(self.entries.len()) as u64;
+        if removed > 0 {
+            self.invalidations += removed;
+        }
     }
 
     /// Clear all cached entries (called on `/reload` epoch transition).

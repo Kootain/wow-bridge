@@ -285,6 +285,7 @@ class DomainOverlayWindow(QWidget):
         # Rolling event logs (thread-safe deque appends from WowBridgeClient reader thread)
         self._cast_log: deque[_EventLogLine] = deque(maxlen=6)
         self._combat_log: deque[_EventLogLine] = deque(maxlen=5)
+        self._battle_log: deque[_EventLogLine] = deque(maxlen=8)
         self._inv_log: deque[_EventLogLine] = deque(maxlen=10)
         self._app_log: deque[_EventLogLine] = deque(maxlen=5)
         self._auction_book: BookDepth | None = None
@@ -300,6 +301,7 @@ class DomainOverlayWindow(QWidget):
         for event in (
             "core.app_changed",
             "combat.cast", "combat.state", "combat.encounter", "combat.player_dead",
+            "combat.log", "combat.meter_updated", "combat.meter_reset",
             "inventory.loot_item", "inventory.loot_money", "inventory.changed",
         ):
             client.on_event(event, self._record_domain_event)
@@ -363,6 +365,20 @@ class DomainOverlayWindow(QWidget):
             case "combat.player_dead":
                 log = self._combat_log
                 text = "复活" if data.get("alive") else "死亡"
+            case "combat.log":
+                log = self._battle_log
+                lost_val = int(data.get("lost", event.lost) or 0)
+                lost_tag = f" <span style='color:#f59e0b'>[lost={lost_val}]</span>" if lost_val > 0 else ""
+                text = f"#{field('seq', str(event.seq))} {field('text')}{lost_tag}"
+            case "combat.meter_updated":
+                log = self._combat_log
+                text = (
+                    f"Meter session={field('current_session_id', '0')} "
+                    f"done={field('last_completed_session_id', '0')} ({field('reason')})"
+                )
+            case "combat.meter_reset":
+                log = self._combat_log
+                text = "Damage Meter 已重置"
             case "inventory.loot_item":
                 log = self._inv_log
                 text = (
@@ -630,6 +646,11 @@ class DomainOverlayWindow(QWidget):
         self._stack.addWidget(scroll)
 
     def _build_combat_page(self) -> None:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("background: transparent;")
+
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(8, 2, 8, 2)
@@ -673,8 +694,23 @@ class DomainOverlayWindow(QWidget):
         l5.addWidget(self._combat_ev_lbl)
         lay.addWidget(c5)
 
+        # Battle Log (combat.log)
+        c6, l6 = _make_section_card("Combat Log 战斗记录 (combat.log · |K Glyph)")
+        self._combat_log_meta_lbl = _make_rich_label("<span style='color:#64748b'>等待数据...</span>")
+        self._combat_log_feed_lbl = _make_rich_label("<span style='color:#64748b'>暂无记录</span>")
+        l6.addWidget(self._combat_log_meta_lbl)
+        l6.addWidget(self._combat_log_feed_lbl)
+        lay.addWidget(c6)
+
+        # Damage Meter (combat.meter)
+        c7, l7 = _make_section_card("Damage Meter 统计会话 (combat.meter)")
+        self._combat_meter_lbl = _make_rich_label("<span style='color:#64748b'>等待数据...</span>")
+        l7.addWidget(self._combat_meter_lbl)
+        lay.addWidget(c7)
+
         lay.addStretch(1)
-        self._stack.addWidget(page)
+        scroll.setWidget(page)
+        self._stack.addWidget(scroll)
 
     def _build_world_page(self) -> None:
         page = QWidget()
@@ -1296,6 +1332,36 @@ class DomainOverlayWindow(QWidget):
             self._combat_ev_lbl.setText(
                 "<br/>".join(f"<span style='color:#64748b'>[{x.ts}]</span> {x.text}" for x in self._combat_log)
             )
+
+        # 6. Combat log (combat.log)
+        try:
+            cl = self._combat.log.state
+            icon_warn = " <span style='color:#f59e0b'>[建议关图标]</span>" if cl.unit_icons else ""
+            self._combat_log_meta_lbl.setText(
+                f"过滤器: <b>{escape(cl.filter_name or '-')}</b> (#{cl.filter_index}) · "
+                f"{_pill('开启', cl.enabled, '#16a34a')} · "
+                f"事件={cl.enabled_events_count} · seq={cl.last_seq} · "
+                f"glyph={cl.available}/{cl.complete}{icon_warn}"
+            )
+            if self._battle_log:
+                self._combat_log_feed_lbl.setText(
+                    "<br/>".join(f"<span style='color:#64748b'>[{x.ts}]</span> {x.text}" for x in self._battle_log)
+                )
+        except (DomainNotLoadedError, CapabilityNotActiveError) as e:
+            self._combat_log_meta_lbl.setText(f"<span style='color:#f59e0b'>combat.log 未激活 ({type(e).__name__})</span>")
+
+        # 7. Damage meter (combat.meter)
+        try:
+            dm = self._combat.meter.state
+            self._combat_meter_lbl.setText(
+                f"{_pill('可用', dm.available, '#16a34a')} {_pill('战斗中', dm.in_combat, '#ef4444')} · "
+                f"当前 session_id=<b>{dm.current_session_id}</b> · "
+                f"上次完成=<b>{dm.last_completed_session_id}</b> · "
+                f"总数={dm.session_count}<br/>"
+                f"名称: {escape(dm.current_session_name or '-')}"
+            )
+        except (DomainNotLoadedError, CapabilityNotActiveError) as e:
+            self._combat_meter_lbl.setText(f"<span style='color:#f59e0b'>combat.meter 未激活 ({type(e).__name__})</span>")
 
     def _refresh_world(self) -> None:
         try:

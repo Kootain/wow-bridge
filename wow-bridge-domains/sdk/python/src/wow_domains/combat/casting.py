@@ -20,6 +20,9 @@ class CastingState:
     spell_name: str = ""
     start_ms: int = 0
     end_ms: int = 0
+    elapsed_ms: int = 0
+    remaining_ms: int = 0
+    total_cast_ms: int = 0
     not_interruptible: bool = False
     is_trade_skill: bool = False
     target_casting: bool = False
@@ -35,6 +38,8 @@ class CastingState:
 
     @property
     def duration_ms(self) -> int:
+        if self.total_cast_ms > 0:
+            return self.total_cast_ms
         if self.end_ms > self.start_ms > 0:
             return self.end_ms - self.start_ms
         return 0
@@ -59,10 +64,13 @@ class CastEvent:
     spell_name: str = ""
     seq: int = 0
     lost: int = 0
+    received_at_ns: int = 0
 
     @classmethod
     def from_event(cls, ev: EventMessage) -> CastEvent:
         d = ev.data if isinstance(ev.data, dict) else {}
+        ts = d.get("received_at_ns")
+        received_at_ns = int(ts) if isinstance(ts, int) and ts > 0 else int(ev.received_at_ns)
         return cls(
             unit=str(d.get("unit", "player")),
             kind=str(d.get("kind", "")),
@@ -70,6 +78,7 @@ class CastEvent:
             spell_name=str(d.get("spell_name", "")),
             seq=ev.seq,
             lost=ev.lost,
+            received_at_ns=received_at_ns,
         )
 
 

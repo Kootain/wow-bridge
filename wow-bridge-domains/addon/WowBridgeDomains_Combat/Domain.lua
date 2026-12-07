@@ -34,5 +34,22 @@ WowDomains.RegisterDomain("combat", {
             combatProtected = false,
             mount = NS.Events.Mount,
         },
+        log = {
+            tier = "none",
+            combatProtected = true,
+            mount = NS.Log.Mount,
+        },
+        meter = {
+            tier = "M",
+            combatProtected = false,
+            mount = NS.Meter.Mount,
+        },
+        dispatch = {
+            tier = "none",
+            combatProtected = false,
+            mount = function()
+                return function() end
+            end,
+        },
     },
 })

@@ -116,6 +116,8 @@ local function calibratePriceConvention(job, frameStart)
     if probe.index < job.total and probe.unit + probe.stack < 12 then return end
     if probe.unit + probe.stack >= 2 then
         calibratedBuyoutPerUnit = probe.unit >= probe.stack
+        if type(_G.WowDomainsDB) ~= "table" then _G.WowDomainsDB = {} end
+        _G.WowDomainsDB.auctionReplicateBuyoutPerUnit = calibratedBuyoutPerUnit
     end
     job.buyoutPerUnit = calibratedBuyoutPerUnit ~= false
     job.priceProbe = nil
@@ -205,16 +207,28 @@ local function finish(job)
     })
 end
 
+local function currentQueuePackets()
+    return WowBridge and WowBridge.GetStats and (WowBridge:GetStats().queuePackets or 0) or 0
+end
+
 local function queuedTooMuch()
-    return WowBridge and WowBridge.GetStats and (WowBridge:GetStats().queuePackets or 0) > MAX_QUEUE_PACKETS
+    return currentQueuePackets() > MAX_QUEUE_PACKETS
 end
 
 local function update(job)
     if not job.total then return end
     local options = job.options
     local collecting = job.index < job.total
-    job.waitingForTransport = (options.raw or not collecting) and queuedTooMuch()
-    if job.waitingForTransport then return end
+    local qPackets = currentQueuePackets()
+    job.waitingForTransport = (options.raw or not collecting) and qPackets > MAX_QUEUE_PACKETS
+    if job.waitingForTransport then
+        if job.lastWaitQueuePackets and qPackets < job.lastWaitQueuePackets then
+            job:Touch()
+        end
+        job.lastWaitQueuePackets = qPackets
+        return
+    end
+    job.lastWaitQueuePackets = nil
 
     local frameStart = debugprofilestop()
     local processed = 0
@@ -265,6 +279,12 @@ local function onReplicate(job)
     job.total = C_AuctionHouse.GetNumReplicateItems()
     job.replicatedAt = GetServerTime()
     if not job.options.raw then
+        if calibratedBuyoutPerUnit == nil then
+            local db = _G.WowDomainsDB
+            if type(db) == "table" and type(db.auctionReplicateBuyoutPerUnit) == "boolean" then
+                calibratedBuyoutPerUnit = db.auctionReplicateBuyoutPerUnit
+            end
+        end
         job.buyoutPerUnit = calibratedBuyoutPerUnit ~= false
         local livePrices = job.read.commodityBestAsks
         if calibratedBuyoutPerUnit == nil and job.total > 0 and next(livePrices) then

@@ -9,7 +9,7 @@ pub mod world;
 use serde_json::{Map, Number, Value};
 use wb_proto::minipack::MpValue;
 
-/// Parse WoW compact duration text (e.g. `"27 m"`, `"8.5s"`, `"1 h"`, `"<1m"`, `"12"`) into seconds.
+/// Parse WoW compact or compound duration text (e.g. `"27 m"`, `"1m 14s"`, `"8.5s"`, `"1h 5m"`, `"<1m"`, `"12"`) into seconds.
 pub fn parse_duration_text(text: Option<&str>) -> Option<f64> {
     let raw = text?.trim();
     if raw.is_empty() {
@@ -21,40 +21,65 @@ pub fn parse_duration_text(text: Option<&str>) -> Option<f64> {
     }
 
     let bytes = s.as_bytes();
-    let mut idx = 0usize;
-    let mut saw_digit = false;
-    let mut saw_dot = false;
-    while idx < bytes.len() {
-        let b = bytes[idx];
-        if b.is_ascii_digit() {
-            saw_digit = true;
-            idx += 1;
-        } else if b == b'.' && !saw_dot {
-            saw_dot = true;
-            idx += 1;
-        } else {
+    let mut i = 0usize;
+    let mut total = 0.0f64;
+    let mut parts = 0usize;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
             break;
         }
-    }
-    if !saw_digit {
-        return None;
+
+        let num_start = i;
+        let mut saw_digit = false;
+        let mut saw_dot = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_digit() {
+                saw_digit = true;
+                i += 1;
+            } else if b == b'.' && !saw_dot {
+                saw_dot = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if !saw_digit {
+            return None;
+        }
+        let val: f64 = s[num_start..i].parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = s[unit_start..i].to_ascii_lowercase();
+        let mult = match unit.as_str() {
+            "" | "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            "d" => 86_400.0,
+            _ => return None,
+        };
+        total += val * mult;
+        parts += 1;
     }
 
-    let num_str = &s[..idx];
-    let val: f64 = num_str.parse().ok()?;
-    if !val.is_finite() || val < 0.0 {
-        return None;
+    if parts > 0 && total.is_finite() {
+        Some(total)
+    } else {
+        None
     }
-
-    let unit = s[idx..].trim().to_ascii_lowercase();
-    let mult = match unit.as_str() {
-        "" | "s" => 1.0,
-        "m" => 60.0,
-        "h" => 3600.0,
-        "d" => 86_400.0,
-        _ => return None,
-    };
-    Some(val * mult)
 }
 
 /// Parse a Glyph-decoded integer string (ignoring commas and whitespace), or return `None`.

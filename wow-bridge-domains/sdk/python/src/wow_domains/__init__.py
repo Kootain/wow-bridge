@@ -1,6 +1,12 @@
 """`wow_domains` — Layer 2 WoW Game Domain SDK built on `wow-bridge`."""
 
 from wow_domains.auction import AuctionDomain, AuctionRead, AuctionTrade
+from wow_domains.character import (
+    CharacterActionBars,
+    CharacterDomain,
+    CharacterProfile,
+    CharacterSpellbook,
+)
 from wow_domains.base import (
     ActionResult,
     CapabilityBase,
@@ -21,8 +27,11 @@ from wow_domains.combat import (
     CombatAuras,
     CombatCasting,
     CombatCooldowns,
+    CombatDispatch,
     CombatDomain,
     CombatEvents,
+    CombatLog,
+    CombatMeter,
     CombatVitals,
 )
 from wow_domains.client import WowDomainsClient
@@ -46,11 +55,18 @@ __all__ = [
     "CapabilityBase",
     "CapabilityNotActiveError",
     "ChannelDisabledError",
+    "CharacterActionBars",
+    "CharacterDomain",
+    "CharacterProfile",
+    "CharacterSpellbook",
     "CombatAuras",
     "CombatCasting",
     "CombatCooldowns",
+    "CombatDispatch",
     "CombatDomain",
     "CombatEvents",
+    "CombatLog",
+    "CombatMeter",
     "CombatVitals",
     "CoreDomain",
     "CoreHubUnavailableError",

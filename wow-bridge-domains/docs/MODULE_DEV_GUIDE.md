@@ -234,6 +234,17 @@ C:\Users\admin\anaconda3\envs\py313\python.exe .\wow-bridge-domains\scripts\run_
 
 ### 5.2 WoW 12.x（含 `_forever_`）API 与 Secret 怪癖
 
+- **[2026-12-07] [`combat.log`] `COMBAT_LOG_MESSAGE` `|K` 穿透、后台保活与 `ApplyFilterSettings` 保护弹窗**
+  - **现象**：`_forever_` 实机验证中，注册 `COMBAT_LOG_EVENT_UNFILTERED` 会弹保护窗；`C_CombatLog.ApplyFilterSettings(...)` 即便脱战期也会弹保护窗；切回「综合」页签时 `Blizzard_CombatLog` 的 `OnHide` 会关闭过滤事件流；此外爆发期若直接覆写字形槽位会漏行，且 `RefilterEntries()` 会补发 `order == Enum.CombatLogMessageOrder.Oldest` 历史行。
+  - **解法**：
+    1. 改听无限制事件 `COMBAT_LOG_MESSAGE` 并透传其 `|K` 保护文本至 `GlyphModule("dom_clog")`（`WkGlyph.ttf` 实机已验证可清晰渲染且自动剥离 `|H` 超链接，同时忽略 `order == Oldest`）；
+    2. Lua 侧维护 2048 容量内存 FIFO + 24 个屏幕字形槽位（`maxRows = 25`）+ `90ms` 单槽最小驻留时间，平时 1 帧直出、爆发平稳排空不覆写，配合单调递增 `seq` 由 `wd-core` 幂等去重并精确计算 `lost`；
+    3. 严禁插件调用 `C_CombatLog.ApplyFilterSettings`，改由玩家在原生「战斗记录 → 设置」中配置过滤器并只读同步 `Blizzard_CombatLog_Filters` 元数据到 `State("log_filter")`；通过 1s 轮询 `C_CombatLog.SetFilteredEventsEnabled(true)` 在非「战斗记录」页签后台保活且不 hook 暴雪框体（零污染）。
+
+- **[2026-12-07] [`combat.meter`] `C_DamageMeter` 战中 `session_id` 可读但聚合数值为 `SecretWhenInCombat`**
+  - **现象**：`_forever_` 上 `C_DamageMeter.IsDamageMeterAvailable()` 返回 `true`；`GetAvailableCombatSessions()` 与 `DAMAGE_METER_COMBAT_SESSION_UPDATED(_, sessionID)` 战中可明文读取，而 `GetCombatSessionFromID/Type` 与 `GetCombatSessionSourceFromID/Type` 标注了 `SecretWhenInCombat = true`。
+  - **解法**：在 `State("meter")`（`FAST` 通道）常驻上报 `current_session_id`、`last_completed_session_id` 与 `session_count` 供全时段无上行读取（且战中轮询防 `current_session_id` 回退）；聚合明细查询（`meter.session` / `meter.source` / `meter.summary`）在入口拦截战斗状态并返回 `UNREADABLE ("IN_COMBAT_SECRET")`，脱战后一次返回明文技能与目标拆分，`wd-core` 在战斗态切换、会话变更或重置时自动失效 `combat:meter.*` 查询缓存。
+
 - **[2026-12-02] [`auction.trade`] 大宗购买的报价请求与已锁定报价确认使用不同流程**
   - **现象** 正常报价后的确认可能与拍卖行通用限流窗口重叠。对两步复用同一个限流检查会提前拒绝确认。相同的报价事件也可能重复送达。
   - **解法** 启动报价前等待通用限流恢复。确认时检查已有令牌和可读取的游戏报价倒计时，再按 Forever 原生界面调用 `ConfirmCommoditiesPurchase`。重复报价数据保持原确认期限，价格变化会使令牌失效。 [暴雪原生购买窗口](https://raw.githubusercontent.com/Gethe/wow-ui-source/forever/Interface/AddOns/Blizzard_AuctionHouseUI/Shared/Blizzard_AuctionHouseBuyDialog.lua#L243)

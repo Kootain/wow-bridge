@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 wb-types.workspace = true
 wb-proto.workspace = true
+wb-input.workspace = true
 wb-daemon.workspace = true
 wd-types.workspace = true
 serde.workspace = true

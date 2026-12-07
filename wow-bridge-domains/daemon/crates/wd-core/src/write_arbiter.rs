@@ -96,6 +96,11 @@ impl WriteArbiter {
             .is_some_and(|a| a.local_req_id == local_req_id)
     }
 
+    /// True when a slow `/wb9` write call is currently in flight.
+    pub fn is_busy(&self) -> bool {
+        self.active.is_some()
+    }
+
     /// Acquire an internal Interactive ref (e.g. for `domain.get` with `auto_interactive=true`).
     pub fn acquire_internal_ref(
         &mut self,

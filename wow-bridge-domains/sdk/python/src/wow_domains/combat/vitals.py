@@ -34,8 +34,15 @@ class VitalsState:
     target_exists: bool = False
     target_dead: bool = False
     target_hostile: bool = False
+    target_name: str = ""
     focus_exists: bool = False
     power_type: int = 0
+    shapeshift_form: int = 0
+    secondary_power_type: int = -1
+    secondary_power: int | None = None
+    secondary_power_max: int | None = None
+    pet_exists: bool = False
+    pet_dead: bool = False
     player: UnitVitals = UnitVitals()
     target: UnitVitals | None = None
     focus: UnitVitals | None = None

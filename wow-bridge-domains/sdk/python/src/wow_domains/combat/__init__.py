@@ -8,7 +8,38 @@ from wow_domains.base import DomainBase
 from wow_domains.combat.auras import AuraEntry, AuraGroupSnapshot, AuraState, CombatAuras
 from wow_domains.combat.casting import CastEvent, CastingState, CombatCasting
 from wow_domains.combat.cooldowns import CombatCooldowns, CooldownEntry, CooldownsState
+from wow_domains.combat.dispatch import (
+    AckExpectation,
+    ActionBarKeyBinding,
+    ActionBarSlotEntry,
+    ActionTarget,
+    CancelGuard,
+    CastIntent,
+    CombatDispatch,
+    CombatDispatchAck,
+    DispatchOutcome,
+    DispatchPolicy,
+    DispatchReceipt,
+    DispatcherStatus,
+    FireTiming,
+    KeySpec,
+)
 from wow_domains.combat.events import CombatEvents, CombatStateEvent, EncounterEvent, PlayerDeadEvent
+from wow_domains.combat.log import CombatLog, CombatLogEntryEvent, CombatLogState
+from wow_domains.combat.meter import (
+    CombatMeter,
+    MeterResetEvent,
+    MeterSessionInfo,
+    MeterSessionResult,
+    MeterSessionsResult,
+    MeterSourceEntry,
+    MeterSourceResult,
+    MeterSpellEntry,
+    MeterSpellUnitDetail,
+    MeterState,
+    MeterSummaryResult,
+    MeterUpdatedEvent,
+)
 from wow_domains.combat.vitals import CombatVitals, UnitVitals, VitalsState
 
 
@@ -34,6 +65,9 @@ class CombatDomain(DomainBase):
         self._casting: CombatCasting | None = None
         self._cooldowns: CombatCooldowns | None = None
         self._events: CombatEvents | None = None
+        self._log: CombatLog | None = None
+        self._meter: CombatMeter | None = None
+        self._dispatch: CombatDispatch | None = None
 
     def _cap_kwargs(self) -> dict[str, bool]:
         return {
@@ -72,23 +106,70 @@ class CombatDomain(DomainBase):
             self._events = CombatEvents(self._source, **self._cap_kwargs())
         return self._events
 
+    @property
+    def log(self) -> CombatLog:
+        if self._log is None:
+            self._log = CombatLog(self._source, **self._cap_kwargs())
+        return self._log
+
+    @property
+    def meter(self) -> CombatMeter:
+        if self._meter is None:
+            self._meter = CombatMeter(self._source, **self._cap_kwargs())
+        return self._meter
+
+    @property
+    def dispatch(self) -> CombatDispatch:
+        if self._dispatch is None:
+            self._dispatch = CombatDispatch(self._source, **self._cap_kwargs())
+        return self._dispatch
+
 
 __all__ = [
+    "AckExpectation",
+    "ActionBarKeyBinding",
+    "ActionBarSlotEntry",
+    "ActionTarget",
     "AuraEntry",
     "AuraGroupSnapshot",
     "AuraState",
+    "CancelGuard",
     "CastEvent",
+    "CastIntent",
     "CastingState",
     "CombatAuras",
     "CombatCasting",
     "CombatCooldowns",
+    "CombatDispatch",
+    "CombatDispatchAck",
     "CombatDomain",
     "CombatEvents",
+    "CombatLog",
+    "CombatLogEntryEvent",
+    "CombatLogState",
+    "CombatMeter",
     "CombatStateEvent",
     "CombatVitals",
     "CooldownEntry",
     "CooldownsState",
+    "DispatchOutcome",
+    "DispatchPolicy",
+    "DispatchReceipt",
+    "DispatcherStatus",
     "EncounterEvent",
+    "FireTiming",
+    "KeySpec",
+    "MeterResetEvent",
+    "MeterSessionInfo",
+    "MeterSessionResult",
+    "MeterSessionsResult",
+    "MeterSourceEntry",
+    "MeterSourceResult",
+    "MeterSpellEntry",
+    "MeterSpellUnitDetail",
+    "MeterState",
+    "MeterSummaryResult",
+    "MeterUpdatedEvent",
     "PlayerDeadEvent",
     "UnitVitals",
     "VitalsState",

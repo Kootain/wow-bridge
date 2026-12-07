@@ -348,6 +348,7 @@ class WowDomainsClient:
         push_min_interval_ms: int = 0, role: str | None = None,
     ) -> None:
         from wow_domains.auction import AuctionDomain
+        from wow_domains.character import CharacterDomain
         from wow_domains.combat import CombatDomain
         from wow_domains.core import CoreDomain
         from wow_domains.inventory import InventoryDomain
@@ -367,6 +368,7 @@ class WowDomainsClient:
         self.bridge._wow_domains_adapter = self._adapter
         self.core = CoreDomain(self, check_on_init=False)
         self.combat = CombatDomain(self, check_on_init=False)
+        self.character = CharacterDomain(self, check_on_init=False)
         self.world = WorldDomain(self, check_on_init=False)
         self.inventory = InventoryDomain(self, check_on_init=False)
         self.auction = AuctionDomain(self, check_on_init=False)

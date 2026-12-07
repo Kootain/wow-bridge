@@ -2,6 +2,7 @@
 
 pub mod auction;
 pub mod combat;
+pub mod combat_dispatch;
 pub mod core;
 pub mod error;
 pub mod inventory;
@@ -10,6 +11,7 @@ pub mod world;
 
 pub use auction::*;
 pub use combat::*;
+pub use combat_dispatch::*;
 pub use core::*;
 pub use error::{DomainError, DomainErrorCode};
 pub use inventory::*;

@@ -11,4 +11,6 @@ Auras.lua
 Casting.lua
 Cooldowns.lua
 Events.lua
+Log.lua
+Meter.lua
 Domain.lua

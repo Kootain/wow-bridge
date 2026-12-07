@@ -48,6 +48,7 @@ class AuraState:
     player_debuffs: AuraGroupSnapshot = AuraGroupSnapshot()
     target_buffs: AuraGroupSnapshot = AuraGroupSnapshot()
     target_debuffs: AuraGroupSnapshot = AuraGroupSnapshot()
+    target_own_debuffs: AuraGroupSnapshot = AuraGroupSnapshot()
 
 
 class CombatAuras(CapabilityBase):
@@ -72,6 +73,7 @@ class CombatAuras(CapabilityBase):
             player_debuffs=self._group(raw.get("player_debuffs")),
             target_buffs=self._group(raw.get("target_buffs")),
             target_debuffs=self._group(raw.get("target_debuffs")),
+            target_own_debuffs=self._group(raw.get("target_own_debuffs")),
         )
 
     def has_player_buff(self, name: str, *, exact: bool = False) -> bool | None:
@@ -85,3 +87,6 @@ class CombatAuras(CapabilityBase):
 
     def has_target_debuff(self, name: str, *, exact: bool = False) -> bool | None:
         return self.state.target_debuffs.has(name, exact=exact)
+
+    def has_target_own_debuff(self, name: str, *, exact: bool = False) -> bool | None:
+        return self.state.target_own_debuffs.has(name, exact=exact)
