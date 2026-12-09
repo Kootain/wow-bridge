@@ -44,6 +44,11 @@ WowDomains.RegisterDomain("combat", {
             combatProtected = false,
             mount = NS.Meter.Mount,
         },
+        boss = {
+            tier = "S",
+            combatProtected = true,
+            mount = NS.Boss.Mount,
+        },
         dispatch = {
             tier = "none",
             combatProtected = false,

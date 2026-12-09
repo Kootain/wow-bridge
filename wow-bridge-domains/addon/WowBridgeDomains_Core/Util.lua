@@ -60,6 +60,43 @@ function Util.SafeVal(val, fallback)
     return val
 end
 
+function Util.WowMs()
+    if GetTime then
+        local ok, t = pcall(GetTime)
+        if ok and type(t) == "number" and not Util.IsSecret(t) then
+            return math.floor(t * 1000 + 0.5)
+        end
+    end
+    return 0
+end
+
+-- Resolve full unit display name (preserves multi-word names like `First Last` on Forever).
+function Util.SafeUnitName(unit)
+    if not unit then return "" end
+    local best = ""
+    if GetUnitName then
+        local s = Util.SafeStr(GetUnitName, unit, false)
+        if s ~= "" then
+            -- Strip cross-realm marker ` (*)` appended by GetUnitName when showServerName=false
+            s = s:gsub("%s*%(%*%)$", "")
+            best = s
+        end
+    end
+    if UnitFullName then
+        local ok, n = pcall(UnitFullName, unit)
+        if ok and type(n) == "string" and not Util.IsSecret(n) and #n > #best then
+            best = n
+        end
+    end
+    if UnitName then
+        local ok, n = pcall(UnitName, unit)
+        if ok and type(n) == "string" and not Util.IsSecret(n) and #n > #best then
+            best = n
+        end
+    end
+    return best
+end
+
 function Util.Print(msg)
     if DEFAULT_CHAT_FRAME then
         DEFAULT_CHAT_FRAME:AddMessage("|cff38bdf8[WowDomains]|r " .. tostring(msg))

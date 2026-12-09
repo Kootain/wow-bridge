@@ -270,7 +270,7 @@ local function buildProfileSnapshot(Util, includeUnlearned)
     end
 
     return {
-        name = Util.SafeStr(UnitName, "player"),
+        name = Util.SafeUnitName and Util.SafeUnitName("player") or Util.SafeStr(UnitName, "player"),
         realm = realm,
         class_file = classFile,
         class_name = className,

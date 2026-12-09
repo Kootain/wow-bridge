@@ -4,6 +4,7 @@ pub mod auction;
 pub mod combat;
 pub mod core;
 pub mod inventory;
+pub mod social;
 pub mod world;
 
 use serde_json::{Map, Number, Value};

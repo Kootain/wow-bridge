@@ -7,6 +7,7 @@ pub mod core;
 pub mod error;
 pub mod inventory;
 pub mod protocol;
+pub mod social;
 pub mod world;
 
 pub use auction::*;
@@ -16,6 +17,7 @@ pub use core::*;
 pub use error::{DomainError, DomainErrorCode};
 pub use inventory::*;
 pub use protocol::*;
+pub use social::*;
 pub use world::*;
 
 #[cfg(test)]
@@ -87,6 +89,7 @@ mod tests {
             world: None,
             inventory: None,
             auction: None,
+            social: None,
             removed: vec!["combat.auras".into()],
         };
         let snap_bytes = rmp_serde::to_vec_named(&snap).expect("encode snap");

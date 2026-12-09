@@ -1135,6 +1135,18 @@ impl CombatDispatcher {
                 return;
             }
 
+            // If target dies / disappears while queued in SQW, drop the stale intent immediately
+            // rather than firing it at a newly-tabbed target or waiting until fire time.
+            if let Err(reason) = self.check_vitals_guardrails(store) {
+                self.abort_all(
+                    DispatchOutcome::Canceled,
+                    &format!("target_guardrail_lost:{reason}"),
+                    store.rev(),
+                    actions,
+                );
+                return;
+            }
+
             if now >= active.scheduled_fire_at {
                 // Optical completeness hold (Guardrail 3): wait for complete frame until TTL expires.
                 if self.policy.require_glyph_complete && !is_optical_complete(store) {
@@ -1263,7 +1275,20 @@ impl CombatDispatcher {
             return;
         }
 
-        // 3. Check AwaitingAck retry / timeout
+        // 3. Check AwaitingAck target guardrails, retry, and timeout
+        if let EngineState::AwaitingAck { .. } = &self.state {
+            // If target died / disappeared / became non-hostile mid-flight, release AwaitingAck
+            // immediately instead of retrying on a dead mob or blocking target switches for 1.4s.
+            if let Err(reason) = self.check_vitals_guardrails(store) {
+                self.abort_all(
+                    DispatchOutcome::Canceled,
+                    &format!("target_guardrail_lost:{reason}"),
+                    store.rev(),
+                    actions,
+                );
+                return;
+            }
+        }
         if let EngineState::AwaitingAck { active } = &self.state {
             let retry_interval =
                 Duration::from_millis(u64::from(active.intent.retry_interval_ms.max(40)));
@@ -1474,7 +1499,19 @@ impl CombatDispatcher {
         if active.pressed_at.is_none() {
             active.pressed_at = Some(now);
             active.pressed_at_ns = Some(now_unix_ns());
-            let (_, cur_wait) = self.compute_sqw_fire_time(&active.intent.target, store, now);
+            let is_hardcast_cancel = active.effective_timing == FireTiming::InterruptAndCast
+                && !active
+                    .intent
+                    .cancel_guard
+                    .as_ref()
+                    .is_some_and(|g| g.is_channel_cancel);
+            let cur_wait = if is_hardcast_cancel {
+                // Hardcast cancel rolls back GCD immediately; never inherit the interrupted
+                // cast's 1500ms remaining time into `sqw_grace` or retries will starve past TTL.
+                0
+            } else {
+                self.compute_sqw_fire_time(&active.intent.target, store, now).1
+            };
             active.wait_ms_at_press = cur_wait;
             if active.effective_timing == FireTiming::SpellQueueWindow {
                 self.sqw_total = self.sqw_total.saturating_add(1);
@@ -1513,6 +1550,17 @@ impl CombatDispatcher {
         alloc_req_id: &mut impl FnMut() -> u64,
         actions: &mut Vec<ExtensionAction>,
     ) {
+        // Track lowest GCD observed while awaiting ACK so a hardcast cancel's GCD rollback
+        // (e.g. 1.5s -> 0.0s -> 1.5s for the new spell) is cleanly recognized by `gcd_refresh`.
+        if let Some(cur_gcd) = store.cooldowns.as_ref().and_then(|c| c.gcd_remaining_sec) {
+            if let EngineState::AwaitingAck { active } = &mut self.state {
+                if let Some(ref mut baseline) = active.baseline {
+                    if cur_gcd < baseline.gcd_rem_sec {
+                        baseline.gcd_rem_sec = cur_gcd;
+                    }
+                }
+            }
+        }
         let EngineState::AwaitingAck { active } = &self.state else {
             return;
         };

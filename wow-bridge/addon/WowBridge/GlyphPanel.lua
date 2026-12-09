@@ -564,7 +564,7 @@ function GlyphPanel:RegisterModule(nsId, key, opts)
     assert(type(fields) == "table" and #fields >= 1 and #fields <= 8, "GlyphModule: fields must be 1..8 column max-char widths")
     local cleanFields = {}
     for i = 1, #fields do
-        cleanFields[i] = max(1, min(48, floor(tonumber(fields[i]) or 4)))
+        cleanFields[i] = max(1, min(96, floor(tonumber(fields[i]) or 4)))
     end
 
     local modIds = {}

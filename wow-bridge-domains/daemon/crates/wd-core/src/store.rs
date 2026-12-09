@@ -8,24 +8,28 @@ use wb_proto::minipack;
 use wb_types::ipc::{GlyphModuleState, StateSlotEntry};
 use wb_types::proto::CodecKind;
 use wd_types::{
-    AppSummary, AuctionStateSection, AuctionStatusState, AurasState, CastingState,
+    AppSummary, AuctionStateSection, AuctionStatusState, AurasState, BossesState, CastingState,
     CombatLogEntryEvent, CombatLogState, CombatStateSection, CooldownsState, CoreStateSection,
-    DomainError, DomainErrorCode, DomainStatePayload, ExternalClientInfo, HubState,
-    InventoryStateSection, MeterState, NavState, SummaryState, VitalsState, WorldStateSection,
-    WriteLockStatus, ZoneState,
+    DomainError, DomainErrorCode, DomainStatePayload, ExternalClientInfo, GroupState, HubState,
+    InventoryStateSection, MeterState, NavState, RaidTargetChangedEvent, SocialStateSection,
+    SummaryState, VitalsState, WorldStateSection, WriteLockStatus, ZoneState,
 };
 
 use crate::decoder::auction::decode_auction_status;
 use crate::decoder::combat::{
-    decode_auras, decode_casting, decode_combat_log_state, decode_cooldowns, decode_log_filter,
-    decode_meter_state, decode_vitals, decode_vitals_meta, extract_combat_log_entries,
-    LogFilterMeta, VitalsMeta,
+    decode_auras, decode_boss_meta, decode_bosses, decode_casting, decode_combat_log_state,
+    decode_cooldowns, decode_log_filter, decode_meter_state, decode_vitals, decode_vitals_meta,
+    extract_combat_log_entries, BossMeta, LogFilterMeta, VitalsMeta,
 };
 use crate::decoder::core::{
     decode_apps_map, decode_hub_base, decode_legacy_caps, decode_registry_stream, merge_hub_state,
     DecodedHubBase, DecodedRegistry,
 };
 use crate::decoder::inventory::decode_summary;
+use crate::decoder::social::{
+    decode_group_state, decode_marked_units_glyph, decode_raid_targets_glyph,
+    decode_roster_stream, merge_group_state, DecodedRosterStream, GroupStateBase,
+};
 use crate::decoder::world::{decode_nav, decode_zone};
 
 /// Bitmask of tracked state capabilities inside [`DomainStore`].
@@ -47,6 +51,8 @@ impl CapMask {
     pub const AUCTION_STATUS: Self = Self(1 << 10);
     pub const COMBAT_LOG: Self = Self(1 << 11);
     pub const COMBAT_METER: Self = Self(1 << 12);
+    pub const COMBAT_BOSS: Self = Self(1 << 13);
+    pub const SOCIAL_GROUP: Self = Self(1 << 14);
 
     pub const CORE_ALL: Self = Self(
         Self::CORE_HUB.0 | Self::CORE_EXTERNAL_CLIENTS.0 | Self::CORE_WRITE_LOCK.0,
@@ -57,17 +63,20 @@ impl CapMask {
             | Self::COMBAT_CASTING.0
             | Self::COMBAT_COOLDOWNS.0
             | Self::COMBAT_LOG.0
-            | Self::COMBAT_METER.0,
+            | Self::COMBAT_METER.0
+            | Self::COMBAT_BOSS.0,
     );
     pub const WORLD_ALL: Self = Self(Self::WORLD_ZONE.0 | Self::WORLD_NAV.0);
     pub const INVENTORY_ALL: Self = Self(Self::INVENTORY_SUMMARY.0);
     pub const AUCTION_ALL: Self = Self(Self::AUCTION_STATUS.0);
+    pub const SOCIAL_ALL: Self = Self(Self::SOCIAL_GROUP.0);
     pub const ALL: Self = Self(
         Self::CORE_ALL.0
             | Self::COMBAT_ALL.0
             | Self::WORLD_ALL.0
             | Self::INVENTORY_ALL.0
-            | Self::AUCTION_ALL.0,
+            | Self::AUCTION_ALL.0
+            | Self::SOCIAL_ALL.0,
     );
 
     pub const fn is_empty(self) -> bool {
@@ -117,6 +126,7 @@ impl CapMask {
             "combat.cooldowns" => Some(Self::COMBAT_COOLDOWNS),
             "combat.log" => Some(Self::COMBAT_LOG),
             "combat.meter" => Some(Self::COMBAT_METER),
+            "combat.boss" => Some(Self::COMBAT_BOSS),
             "combat.events" | "combat.dispatch" => Some(Self::EMPTY),
             "character" | "character.profile" | "character.spellbook" | "character.actionbars" => {
                 Some(Self::EMPTY)
@@ -130,6 +140,8 @@ impl CapMask {
             "auction" => Some(Self::AUCTION_ALL),
             "auction.status" | "auction.read" => Some(Self::AUCTION_STATUS),
             "auction.trade" => Some(Self::EMPTY),
+            "social" => Some(Self::SOCIAL_ALL),
+            "social.group" => Some(Self::SOCIAL_GROUP),
             _ => None,
         }
     }
@@ -146,10 +158,12 @@ impl CapMask {
             (CapMask::COMBAT_COOLDOWNS, "combat.cooldowns"),
             (CapMask::COMBAT_LOG, "combat.log"),
             (CapMask::COMBAT_METER, "combat.meter"),
+            (CapMask::COMBAT_BOSS, "combat.boss"),
             (CapMask::WORLD_ZONE, "world.zone"),
             (CapMask::WORLD_NAV, "world.nav"),
             (CapMask::INVENTORY_SUMMARY, "inventory.summary"),
             (CapMask::AUCTION_STATUS, "auction.status"),
+            (CapMask::SOCIAL_GROUP, "social.group"),
         ];
         TABLE
             .iter()
@@ -203,11 +217,19 @@ pub struct DomainStore {
 
     // Composite inputs for Glyph-backed combat capabilities
     vitals_meta: Option<VitalsMeta>,
+    boss_meta: Option<BossMeta>,
     log_filter: Option<LogFilterMeta>,
     combat_log_last_seq: u64,
     pending_combat_log_events: Vec<CombatLogEntryEvent>,
     glyph_available: bool,
     glyph_modules: BTreeMap<String, GlyphModuleState>,
+
+    // Composite inputs for `social.group`
+    group_base: Option<GroupStateBase>,
+    roster_stream: Option<DecodedRosterStream>,
+    last_emitted_raid_targets: BTreeMap<String, i32>,
+    raid_target_seq: u16,
+    pending_raid_target_events: Vec<RaidTargetChangedEvent>,
 
     // Materialized domain states
     pub hub: Option<HubState>,
@@ -219,10 +241,12 @@ pub struct DomainStore {
     pub cooldowns: Option<CooldownsState>,
     pub log: Option<CombatLogState>,
     pub meter: Option<MeterState>,
+    pub boss: Option<BossesState>,
     pub zone: Option<ZoneState>,
     pub nav: Option<NavState>,
     pub summary: Option<SummaryState>,
     pub auction_status: Option<AuctionStatusState>,
+    pub group: Option<GroupState>,
 }
 
 impl DomainStore {
@@ -276,6 +300,9 @@ impl DomainStore {
         if self.meter.take().is_some() {
             removed.insert(CapMask::COMBAT_METER);
         }
+        if self.boss.take().is_some() {
+            removed.insert(CapMask::COMBAT_BOSS);
+        }
         if self.zone.take().is_some() {
             removed.insert(CapMask::WORLD_ZONE);
         }
@@ -288,17 +315,26 @@ impl DomainStore {
         if self.auction_status.take().is_some() {
             removed.insert(CapMask::AUCTION_STATUS);
         }
+        if self.group.take().is_some() {
+            removed.insert(CapMask::SOCIAL_GROUP);
+        }
 
         self.hub_base = None;
         self.registry_stream = None;
         self.legacy_caps = None;
         self.legacy_apps = None;
         self.vitals_meta = None;
+        self.boss_meta = None;
         self.log_filter = None;
         self.combat_log_last_seq = 0;
         self.pending_combat_log_events.clear();
         self.glyph_available = false;
         self.glyph_modules.clear();
+        self.group_base = None;
+        self.roster_stream = None;
+        self.last_emitted_raid_targets.clear();
+        self.raid_target_seq = 0;
+        self.pending_raid_target_events.clear();
 
         self.epoch_id = self.epoch_id.saturating_add(1);
         self.bump_rev();
@@ -316,6 +352,8 @@ impl DomainStore {
         let mut recompute_hub = false;
         let mut recompute_vitals = false;
         let mut recompute_log = false;
+        let mut recompute_boss = false;
+        let mut recompute_group = false;
 
         for slot in slots {
             // Safely ignore unresolved numeric namespaces before Manifest arrives.
@@ -383,6 +421,22 @@ impl DomainStore {
                         }
                     }
                 }
+                ("domain.combat", "boss_meta") => {
+                    if let Some(meta) = decode_boss_meta(&val) {
+                        if self.boss_meta.as_ref() != Some(&meta) {
+                            self.boss_meta = Some(meta);
+                            recompute_boss = true;
+                        }
+                    }
+                }
+                ("domain.social", "group") => {
+                    if let Some(base) = decode_group_state(&val) {
+                        if self.group_base.as_ref() != Some(&base) {
+                            self.group_base = Some(base);
+                            recompute_group = true;
+                        }
+                    }
+                }
                 ("domain.world", "zone") => {
                     if let Some(next) = decode_zone(&val) {
                         if self.zone.as_ref() != Some(&next) {
@@ -428,6 +482,12 @@ impl DomainStore {
         if recompute_log && self.recompute_log_state() {
             delta.changed.insert(CapMask::COMBAT_LOG);
         }
+        if recompute_boss && self.recompute_boss() {
+            delta.changed.insert(CapMask::COMBAT_BOSS);
+        }
+        if recompute_group && self.recompute_group() {
+            delta.changed.insert(CapMask::SOCIAL_GROUP);
+        }
 
         if !delta.is_empty() {
             self.bump_rev();
@@ -435,23 +495,41 @@ impl DomainStore {
         delta
     }
 
-    /// Apply a `ServerMsg::Stream` message (handles `domain.core` `"registry"`).
+    /// Apply a `ServerMsg::Stream` message (handles `domain.core` `"registry"` and `domain.social` `"roster"`).
     pub fn apply_stream(&mut self, ns: &str, name: &str, codec: CodecKind, payload: &[u8]) -> StoreDelta {
         let mut delta = StoreDelta::default();
-        if ns != "domain.core" || name != "registry" || codec != CodecKind::MiniPack {
+        if codec != CodecKind::MiniPack {
             return delta;
         }
-        let Ok(val) = minipack::decode(payload) else {
-            return delta;
-        };
-        if let Some(reg) = decode_registry_stream(&val) {
-            if self.registry_stream.as_ref() != Some(&reg) {
-                self.registry_stream = Some(reg);
-                delta.registry_changed = true;
-                if self.recompute_hub() {
-                    delta.changed.insert(CapMask::CORE_HUB);
+        match (ns, name) {
+            ("domain.core", "registry") => {
+                let Ok(val) = minipack::decode(payload) else {
+                    return delta;
+                };
+                if let Some(reg) = decode_registry_stream(&val) {
+                    if self.registry_stream.as_ref() != Some(&reg) {
+                        self.registry_stream = Some(reg);
+                        delta.registry_changed = true;
+                        if self.recompute_hub() {
+                            delta.changed.insert(CapMask::CORE_HUB);
+                        }
+                    }
                 }
             }
+            ("domain.social", "roster") => {
+                let Ok(val) = minipack::decode(payload) else {
+                    return delta;
+                };
+                if let Some(roster) = decode_roster_stream(&val) {
+                    if self.roster_stream.as_ref() != Some(&roster) {
+                        self.roster_stream = Some(roster);
+                        if self.recompute_group() {
+                            delta.changed.insert(CapMask::SOCIAL_GROUP);
+                        }
+                    }
+                }
+            }
+            _ => return delta,
         }
         if !delta.is_empty() {
             self.bump_rev();
@@ -525,6 +603,21 @@ impl DomainStore {
         std::mem::take(&mut self.pending_combat_log_events)
     }
 
+    /// Drain synthetic `social.raid_target_changed` events decoded from `dom_rt` glyph updates.
+    pub fn drain_raid_target_events(&mut self) -> Vec<RaidTargetChangedEvent> {
+        std::mem::take(&mut self.pending_raid_target_events)
+    }
+
+    /// Record a plain-text Lua `raid_target.changed` event; returns `false` if identical to the
+    /// last emitted raid target map (preventing duplicates when both Lua and `dom_rt` fire).
+    pub fn note_lua_raid_targets(&mut self, targets: &BTreeMap<String, i32>) -> bool {
+        if &self.last_emitted_raid_targets == targets {
+            return false;
+        }
+        self.last_emitted_raid_targets = targets.clone();
+        true
+    }
+
     fn recompute_log_state(&mut self) -> bool {
         let mod_clog = self.glyph_modules.get("dom_clog");
         if self.log_filter.is_none() && mod_clog.is_none() && self.log.is_none() {
@@ -538,6 +631,64 @@ impl DomainStore {
         ));
         if self.log != next {
             self.log = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn recompute_boss(&mut self) -> bool {
+        let has_any_boss_mod = self.glyph_modules.contains_key("dom_boss")
+            || self.glyph_modules.contains_key("dom_bcast")
+            || (1..=5).any(|i| {
+                self.glyph_modules.contains_key(&format!("dom_b{i}b"))
+                    || self.glyph_modules.contains_key(&format!("dom_b{i}d"))
+            });
+        if self.boss_meta.is_none() && !has_any_boss_mod && self.boss.is_none() {
+            return false;
+        }
+        let next = Some(decode_bosses(
+            self.boss_meta.as_ref(),
+            self.glyph_available,
+            &self.glyph_modules,
+        ));
+        if self.boss != next {
+            self.boss = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn recompute_group(&mut self) -> bool {
+        let glyph_targets =
+            decode_raid_targets_glyph(self.glyph_available, self.glyph_modules.get("dom_rt"));
+        let glyph_marked =
+            decode_marked_units_glyph(self.glyph_available, self.glyph_modules.get("dom_rtm"));
+        let next = merge_group_state(
+            self.group_base.as_ref(),
+            self.roster_stream.as_ref(),
+            glyph_targets.as_ref(),
+            glyph_marked.as_ref(),
+        );
+        let rt_complete = glyph_targets.as_ref().is_some_and(|(_, c)| *c)
+            || glyph_marked.as_ref().is_some_and(|(_, c)| *c);
+        if rt_complete {
+            if let Some(gs) = next.as_ref() {
+                if gs.raid_targets != self.last_emitted_raid_targets {
+                    self.last_emitted_raid_targets = gs.raid_targets.clone();
+                    self.raid_target_seq = self.raid_target_seq.wrapping_add(1).max(1);
+                    self.pending_raid_target_events.push(RaidTargetChangedEvent {
+                        targets: gs.raid_targets.clone(),
+                        wow_ms: gs.updated_wow_ms,
+                        seq: self.raid_target_seq,
+                        lost: 0,
+                    });
+                }
+            }
+        }
+        if self.group != next {
+            self.group = next;
             true
         } else {
             false
@@ -592,6 +743,12 @@ impl DomainStore {
         }
         if self.recompute_log_state() {
             delta.changed.insert(CapMask::COMBAT_LOG);
+        }
+        if self.recompute_boss() {
+            delta.changed.insert(CapMask::COMBAT_BOSS);
+        }
+        if self.recompute_group() {
+            delta.changed.insert(CapMask::SOCIAL_GROUP);
         }
 
         if !delta.is_empty() {
@@ -688,6 +845,10 @@ impl DomainStore {
                 .contains(CapMask::COMBAT_METER)
                 .then(|| self.meter.clone())
                 .flatten(),
+            boss: include
+                .contains(CapMask::COMBAT_BOSS)
+                .then(|| self.boss.clone())
+                .flatten(),
         };
 
         let world_sec = WorldStateSection {
@@ -715,6 +876,13 @@ impl DomainStore {
                 .flatten(),
         };
 
+        let social_sec = SocialStateSection {
+            group: include
+                .contains(CapMask::SOCIAL_GROUP)
+                .then(|| self.group.clone())
+                .flatten(),
+        };
+
         DomainStatePayload {
             epoch_id: self.epoch_id,
             rev: self.rev,
@@ -724,6 +892,7 @@ impl DomainStore {
             world: (!world_sec.is_empty()).then_some(world_sec),
             inventory: (!inventory_sec.is_empty()).then_some(inventory_sec),
             auction: (!auction_sec.is_empty()).then_some(auction_sec),
+            social: (!social_sec.is_empty()).then_some(social_sec),
             removed: removed.to_cap_names(),
         }
     }
@@ -743,10 +912,12 @@ impl DomainStore {
             ("combat", "cooldowns") => to_val(serde_json::to_value(&self.cooldowns)),
             ("combat", "log") => to_val(serde_json::to_value(&self.log)),
             ("combat", "meter") => to_val(serde_json::to_value(&self.meter)),
+            ("combat", "boss") => to_val(serde_json::to_value(&self.boss)),
             ("world", "zone") => to_val(serde_json::to_value(&self.zone)),
             ("world", "nav") => to_val(serde_json::to_value(&self.nav)),
             ("inventory", "summary") => to_val(serde_json::to_value(&self.summary)),
             ("auction", "status" | "read") => to_val(serde_json::to_value(&self.auction_status)),
+            ("social", "group") => to_val(serde_json::to_value(&self.group)),
             _ => Err(DomainError::new(
                 DomainErrorCode::InvalidParams,
                 format!("unknown state capability '{domain}.{capability}'"),

@@ -18,7 +18,7 @@ pub const MOD_DELIM: char = '|';
 pub const FIELD_SEP: char = '§';
 
 const SEARCH_RADIUS: i32 = 4;
-const THRESHOLD: u8 = 128;
+const THRESHOLD: u8 = 80;
 const FIELD_DY: [i32; 4] = [0, 1, -1, 2];
 const START_DX: [i32; 4] = [1, 0, 2, -1];
 const EMPTY_DX: [i32; 3] = [2, 1, 3];
@@ -469,6 +469,57 @@ fn scan_sep(img: &RgbImage, codec: &GlyphCodec, x: i32, y: i32, m: u32, limit_x:
     None
 }
 
+enum GapResync {
+    NextGlyph(i32, char),
+    EndOfField(i32),
+    Lost,
+}
+
+/// Recover alignment after a missing-charset blank gap (`code == 0`), inline icon texture,
+/// or fallback-font glyph (`decode_code == None`) inside a field, scanning forward for either
+/// the closing `§` or a verified exact-CRC WkGlyph character (confirmed by an exact follower
+/// glyph or `§`).
+fn resync_after_gap(
+    img: &RgbImage,
+    codec: &GlyphCodec,
+    start_x: i32,
+    fy: i32,
+    row_y: i32,
+    m: u32,
+    adv: i32,
+    limit_x: i32,
+) -> GapResync {
+    let gw = (GLYPH_W * m) as i32;
+    let mut nx = start_x;
+    while nx + gw <= limit_x {
+        if read_glyph(img, codec, nx, row_y, m, true) == Some(FIELD_SEP)
+            || read_glyph(img, codec, nx, fy, m, true) == Some(FIELD_SEP)
+        {
+            return GapResync::EndOfField(nx + gw);
+        }
+        if let Some(ch) = read_glyph(img, codec, nx, fy, m, true) {
+            if ch != FIELD_SEP && ch != '\u{FFFD}' {
+                let confirmed_by_sep =
+                    find_sep(img, codec, nx + gw, row_y, m, &[0, 1, 2, -1]).is_some()
+                        || find_sep(img, codec, nx + gw, fy, m, &[0, 1, 2, -1]).is_some()
+                        || read_glyph(img, codec, nx + adv, row_y, m, true) == Some(FIELD_SEP)
+                        || read_glyph(img, codec, nx + adv, fy, m, true) == Some(FIELD_SEP);
+                let confirmed_by_next = !confirmed_by_sep
+                    && nx + adv + gw <= limit_x
+                    && matches!(
+                        read_glyph(img, codec, nx + adv, fy, m, true),
+                        Some(next_ch) if next_ch != FIELD_SEP && next_ch != '\u{FFFD}'
+                    );
+                if confirmed_by_sep || confirmed_by_next {
+                    return GapResync::NextGlyph(nx, ch);
+                }
+            }
+        }
+        nx += 1;
+    }
+    GapResync::Lost
+}
+
 /// Read `num_fields` fields terminated by `§` starting immediately after `|<mod_id>|`.
 /// If `num_fields == 0`, reads until no more `§`-terminated fields exist on this row (up to `MAX_FIELDS_FALLBACK`).
 fn read_row_fields(
@@ -501,22 +552,56 @@ fn read_row_fields(
             continue;
         }
 
-        // 2. Locate first character of field (exact CRC match across small (dx, dy) jitter window)
-        let mut found_start: Option<(i32, i32, char)> = None;
+        // 2. Locate first character of field (exact CRC + follower/`§` confirmation across
+        // small (dx, dy) jitter window so dense inline textures like raid target icons cannot
+        // falsely match a single glyph's 4-bit CRC).
+        let mut found_start: Option<(i32, i32, char, bool)> = None;
         'search: for &dy in &FIELD_DY {
             let fy = y as i32 + dy;
             for &dx in &START_DX {
                 let fx = cur_x + dx;
                 if let Some(ch) = read_glyph(img, codec, fx, fy, m, true) {
-                    if ch != FIELD_SEP {
-                        found_start = Some((fx, fy, ch));
-                        break 'search;
+                    if ch != FIELD_SEP && ch != '\u{FFFD}' {
+                        let confirmed_by_sep =
+                            find_sep(img, codec, fx + gw, y as i32, m, &[0, 1, 2, -1]).is_some()
+                                || find_sep(img, codec, fx + gw, fy, m, &[0, 1, 2, -1]).is_some()
+                                || read_glyph(img, codec, fx + adv, y as i32, m, true)
+                                    == Some(FIELD_SEP)
+                                || read_glyph(img, codec, fx + adv, fy, m, true) == Some(FIELD_SEP);
+                        let confirmed_by_next = !confirmed_by_sep
+                            && fx + adv + gw <= lim
+                            && matches!(
+                                read_glyph(img, codec, fx + adv, fy, m, true),
+                                Some(next_ch) if next_ch != FIELD_SEP && next_ch != '\u{FFFD}'
+                            );
+                        let confirmed_ascii_before_gap = !confirmed_by_sep
+                            && !confirmed_by_next
+                            && ch.is_ascii()
+                            && sample_glyph_code(img, fx + adv, fy, m) == Some(0);
+                        if confirmed_by_sep || confirmed_by_next || confirmed_ascii_before_gap {
+                            found_start = Some((fx, fy, ch, false));
+                            break 'search;
+                        }
                     }
                 }
             }
         }
 
-        let Some((fx0, fy, first_ch)) = found_start else {
+        // 2b. If the field begins with an inline texture (e.g. raid target icon) or an
+        // out-of-charset glyph, scan forward to resync onto the first confirmed WkGlyph run.
+        if found_start.is_none() {
+            for &dy in &FIELD_DY {
+                let fy = y as i32 + dy;
+                if let GapResync::NextGlyph(nx, ch) =
+                    resync_after_gap(img, codec, cur_x, fy, y as i32, m, adv, lim)
+                {
+                    found_start = Some((nx, fy, ch, true));
+                    break;
+                }
+            }
+        }
+
+        let Some((fx0, fy, first_ch, leading_gap)) = found_start else {
             if num_fields == 0 && f_idx > 0 {
                 // In self-describing fallback mode, stop cleanly after the last field
                 break;
@@ -531,6 +616,9 @@ fn read_row_fields(
         };
 
         let mut text = String::new();
+        if leading_gap {
+            text.push('?');
+        }
         text.push(first_ch);
         let mut gx = fx0 + adv;
         let mut field_ok = true;
@@ -558,15 +646,32 @@ fn read_row_fields(
                 break;
             };
             if code == 0 {
-                // Reached black space -> look ahead for `§`
+                // Reached black space -> look ahead for `§` first (normal end of field)
                 if let Some(sep_x) = find_sep(img, codec, gx, y as i32, m, &[0, 1, 2, 3])
                     .or_else(|| find_sep(img, codec, gx, fy, m, &[0, 1, 2, 3]))
                 {
                     next_cur_x = Some(sep_x + gw);
-                } else {
-                    field_ok = false;
+                    break;
                 }
-                break;
+                // Otherwise a character outside WkGlyph's charset (e.g. Traditional/rare CJK)
+                // may have rendered a blank gap of arbitrary pixel width before the rest of the field.
+                match resync_after_gap(img, codec, gx + 1, fy, y as i32, m, adv, lim) {
+                    GapResync::NextGlyph(nx, ch) => {
+                        text.push('?');
+                        text.push(ch);
+                        gx = nx + adv;
+                        continue;
+                    }
+                    GapResync::EndOfField(after_sep) => {
+                        text.push('?');
+                        next_cur_x = Some(after_sep);
+                        break;
+                    }
+                    GapResync::Lost => {
+                        field_ok = false;
+                        break;
+                    }
+                }
             }
             match codec.decode_code(code) {
                 Some((ch, _)) => {
@@ -574,11 +679,26 @@ fn read_row_fields(
                     gx += adv;
                 }
                 None => {
-                    field_ok = false;
-                    if let Some(sep_x) = scan_sep(img, codec, gx, y as i32, m, lim) {
-                        next_cur_x = Some(sep_x + gw);
+                    match resync_after_gap(img, codec, gx + 1, fy, y as i32, m, adv, lim) {
+                        GapResync::NextGlyph(nx, ch) => {
+                            text.push('?');
+                            text.push(ch);
+                            gx = nx + adv;
+                            continue;
+                        }
+                        GapResync::EndOfField(after_sep) => {
+                            text.push('?');
+                            next_cur_x = Some(after_sep);
+                            break;
+                        }
+                        GapResync::Lost => {
+                            field_ok = false;
+                            if let Some(sep_x) = scan_sep(img, codec, gx, y as i32, m, lim) {
+                                next_cur_x = Some(sep_x + gw);
+                            }
+                            break;
+                        }
                     }
-                    break;
                 }
             }
         }

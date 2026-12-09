@@ -799,3 +799,370 @@ fn combat_log_and_meter_decoding_dedup_and_epoch_reset() {
     assert!(store.read_state_value("combat", "log").is_ok());
     assert!(store.read_state_value("combat", "meter").is_ok());
 }
+
+#[test]
+fn raid_boss_social_group_and_enhanced_combat_log_events() {
+    use wd_core::decoder::combat::{
+        decode_boss_alert_event, decode_boss_engage_event, decode_countdown_event,
+        decode_encounter_event, decode_log_filter,
+    };
+    use wd_core::decoder::social::{
+        decode_group_changed_event, decode_raid_target_changed_event, decode_ready_check_event,
+    };
+
+    let mut store = DomainStore::new();
+
+    // 1. Enhanced combat.log: braces flags + 3-column [seq, wow_ms, text]
+    let lf_arr = MpValue::Array(vec![
+        MpValue::UInt(1 | 2 | 64 | 128 | 256), // enabled | restricted | unit/spell/item braces
+        MpValue::UInt(3),
+        MpValue::Str("Raid".into()),
+        MpValue::UInt(0x8048),
+        MpValue::UInt(0x0511),
+        MpValue::UInt(11),
+        MpValue::UInt(0),
+    ]);
+    let lf_meta = decode_log_filter(&lf_arr).unwrap();
+    assert!(lf_meta.unit_braces && lf_meta.spell_braces && lf_meta.item_braces);
+    assert!(!lf_meta.timestamp && !lf_meta.full_text);
+
+    // 2. Boss meta + dom_boss + dom_bcast + boss1 AuraContainer
+    let boss_meta = MpValue::Array(vec![
+        MpValue::UInt(0b00011), // boss1 & boss2 exist
+        MpValue::UInt(0b00010), // boss2 dead
+        MpValue::UInt(0b01),    // boss1 casting (kind=1)
+        MpValue::UInt(0b00001), // boss1 notInterruptible known
+        MpValue::UInt(0b00001), // boss1 notInterruptible = true
+        MpValue::Array(vec![
+            MpValue::UInt(3),
+            MpValue::UInt(0),
+            MpValue::UInt(0),
+            MpValue::UInt(0),
+            MpValue::UInt(0),
+        ]),
+        MpValue::Array(vec![
+            MpValue::UInt(42),
+            MpValue::NegInt(1),
+            MpValue::NegInt(1),
+            MpValue::NegInt(1),
+            MpValue::NegInt(1),
+        ]),
+        MpValue::Array(vec![
+            MpValue::UInt(100),
+            MpValue::NegInt(1),
+            MpValue::NegInt(1),
+            MpValue::NegInt(1),
+            MpValue::NegInt(1),
+        ]),
+        MpValue::UInt(452_180),
+    ]);
+
+    // 3. Social group FAST state + DATA roster stream
+    let group_state = MpValue::Array(vec![
+        MpValue::UInt(1 | 2 | 8), // in_group | in_raid | is_assistant
+        MpValue::UInt(2),
+        MpValue::UInt(14),
+        MpValue::UInt(440_120),
+    ]);
+    let d1 = store.apply_state_slots(&[
+        mp_slot("domain.combat", "log_filter", &lf_arr),
+        mp_slot("domain.combat", "boss_meta", &boss_meta),
+        mp_slot("domain.social", "group", &group_state),
+    ]);
+    assert!(d1.changed.contains(CapMask::COMBAT_BOSS));
+    assert!(d1.changed.contains(CapMask::SOCIAL_GROUP));
+    assert!(!store.group.as_ref().unwrap().roster_synced);
+
+    let roster_mp = MpValue::Map(vec![
+        (MpValue::Str("r".into()), MpValue::UInt(14)),
+        (MpValue::Str("f".into()), MpValue::UInt(1 | 2 | 8)),
+        (MpValue::Str("s".into()), MpValue::UInt(2)),
+        (MpValue::Str("t".into()), MpValue::UInt(440_120)),
+        (
+            MpValue::Str("m".into()),
+            MpValue::Array(vec![
+                MpValue::Array(vec![
+                    MpValue::Str("raid1".into()),
+                    MpValue::Str("Kootain Sundowner".into()),
+                    MpValue::Str("Kootain Sundowner".into()),
+                    MpValue::UInt(1),
+                    MpValue::Str("WARRIOR".into()),
+                    MpValue::UInt(1), // TANK
+                    MpValue::UInt(1), // MAINTANK
+                    MpValue::UInt(2), // leader
+                    MpValue::UInt(1), // online
+                    MpValue::UInt(6), // square
+                    MpValue::Str("Player-1-AAAA".into()),
+                ]),
+                MpValue::Array(vec![
+                    MpValue::Str("raid2".into()),
+                    MpValue::Str("温文爾雅 内斯塔".into()),
+                    MpValue::Str("温文爾雅 内斯塔".into()),
+                    MpValue::UInt(2),
+                    MpValue::Str("SHAMAN".into()),
+                    MpValue::UInt(2), // HEALER
+                    MpValue::UInt(0),
+                    MpValue::UInt(1),
+                    MpValue::UInt(1 | 2), // online | dead
+                    MpValue::UInt(0),
+                    MpValue::Str("Player-1-BBBB".into()),
+                ]),
+            ]),
+        ),
+    ]);
+    let roster_bytes = wb_proto::minipack::encode(&roster_mp, true);
+    let d_stream = store.apply_stream(
+        "domain.social",
+        "roster",
+        wb_types::proto::CodecKind::MiniPack,
+        &roster_bytes,
+    );
+    assert!(d_stream.changed.contains(CapMask::SOCIAL_GROUP));
+    let grp = store.group.as_ref().unwrap();
+    assert!(grp.in_group && grp.in_raid && grp.is_assistant && grp.roster_synced);
+    assert_eq!(grp.members.len(), 2);
+    assert_eq!(grp.members[0].name, "Kootain Sundowner");
+    assert_eq!(grp.members[0].role, "TANK");
+    assert_eq!(grp.members[0].raid_role, "MAINTANK");
+    assert_eq!(grp.members[0].raid_target_icon, 6);
+    assert!(grp.members[1].dead);
+
+    // 4. Glyph snapshot for dom_clog (3-column), dom_boss, dom_bcast, dom_b1b/d
+    let mut mods = BTreeMap::new();
+    mods.insert(
+        "dom_clog".into(),
+        glyph_mod(
+            true,
+            &[&[
+                "10",
+                "452310",
+                "[拉格纳罗斯] [拉格纳罗斯之怒] 影响 [Kootain Sundowner] 3.",
+            ]],
+        ),
+    );
+    mods.insert(
+        "dom_boss".into(),
+        glyph_mod(
+            true,
+            &[
+                &["b1", "拉格纳罗斯", "Kootain Sundowner", "712000", "1000000", "85", "100"],
+                &["b2", "烈焰之子", "", "0", "50000", "0", "0"],
+            ],
+        ),
+    );
+    mods.insert(
+        "dom_bcast".into(),
+        glyph_mod(true, &[&["b1", "拉格纳罗斯之怒", "1.6s"]]),
+    );
+    mods.insert("dom_b1b".into(), glyph_mod(true, &[&["熔火护盾", "3", "14s"]]));
+    mods.insert("dom_b1d".into(), glyph_mod(true, &[&["破甲攻击", "5", "24s"]]));
+
+    let d_glyph = store.apply_glyph_snapshot(true, &mods);
+    assert!(d_glyph.changed.contains(CapMask::COMBAT_BOSS));
+    assert!(d_glyph.changed.contains(CapMask::COMBAT_LOG));
+
+    let log_evs = store.drain_combat_log_events();
+    assert_eq!(log_evs.len(), 1);
+    assert_eq!(log_evs[0].seq, 10);
+    assert_eq!(log_evs[0].wow_ms, 452_310);
+
+    let bosses = store.boss.as_ref().expect("bosses state");
+    assert!(bosses.available && bosses.complete);
+    assert_eq!(bosses.wow_ms, 452_180);
+    assert_eq!(bosses.bosses.len(), 2);
+    let b1 = &bosses.bosses[0];
+    assert_eq!(b1.unit, "boss1");
+    assert_eq!(b1.name, "拉格纳罗斯");
+    assert_eq!(b1.target_name, "Kootain Sundowner");
+    assert_eq!(b1.hp, Some(712_000));
+    assert_eq!(b1.power, Some(85));
+    assert_eq!(b1.alt_power, Some(42));
+    assert_eq!(b1.alt_power_max, Some(100));
+    let cast = b1.casting.as_ref().expect("boss1 casting");
+    assert_eq!(cast.kind, "cast");
+    assert_eq!(cast.spell_name, "拉格纳罗斯之怒");
+    assert_eq!(cast.remaining_sec, Some(1.6));
+    assert_eq!(cast.not_interruptible, Some(true));
+    assert_eq!(b1.buffs.entries.len(), 1);
+    assert_eq!(b1.buffs.entries[0].name, "熔火护盾");
+    assert_eq!(b1.debuffs.entries[0].stacks, Some(5));
+    assert!(bosses.bosses[1].dead);
+
+    // 5. New combat.events and social.group event decoders
+    let enc = decode_encounter_event(
+        &MpValue::Map(vec![
+            (MpValue::Str("phase".into()), MpValue::Str("start".into())),
+            (MpValue::Str("encounter_id".into()), MpValue::UInt(672)),
+            (MpValue::Str("name".into()), MpValue::Str("拉格纳罗斯".into())),
+            (MpValue::Str("difficulty_id".into()), MpValue::UInt(9)),
+            (MpValue::Str("group_size".into()), MpValue::UInt(40)),
+            (MpValue::Str("wow_ms".into()), MpValue::UInt(450_100)),
+        ]),
+        1,
+        0,
+    );
+    assert_eq!(enc.group_size, 40);
+    assert_eq!(enc.wow_ms, 450_100);
+
+    let alert = decode_boss_alert_event(
+        &MpValue::Map(vec![
+            (MpValue::Str("kind".into()), MpValue::Str("monster_yell".into())),
+            (MpValue::Str("sender".into()), MpValue::Str("拉格纳罗斯".into())),
+            (MpValue::Str("text".into()), MpValue::Str("太早了！".into())),
+            (MpValue::Str("wow_ms".into()), MpValue::UInt(450_120)),
+        ]),
+        2,
+        0,
+    );
+    assert_eq!(alert.kind, "monster_yell");
+    assert_eq!(alert.wow_ms, 450_120);
+
+    let cd = decode_countdown_event(
+        &MpValue::Map(vec![
+            (MpValue::Str("timer_type".into()), MpValue::UInt(3)),
+            (MpValue::Str("duration_sec".into()), MpValue::UInt(10)),
+            (MpValue::Str("total_sec".into()), MpValue::UInt(10)),
+            (MpValue::Str("wow_ms".into()), MpValue::UInt(440_100)),
+        ]),
+        3,
+        0,
+    );
+    assert_eq!(cd.duration_sec, 10);
+
+    let eng = decode_boss_engage_event(
+        &MpValue::Map(vec![
+            (
+                MpValue::Str("active_units".into()),
+                MpValue::Array(vec![MpValue::Str("boss1".into()), MpValue::Str("boss2".into())]),
+            ),
+            (MpValue::Str("wow_ms".into()), MpValue::UInt(450_150)),
+        ]),
+        4,
+        0,
+    );
+    assert_eq!(eng.active_units, vec!["boss1", "boss2"]);
+
+    let gc = decode_group_changed_event(
+        &MpValue::Map(vec![
+            (MpValue::Str("in_group".into()), MpValue::Bool(true)),
+            (MpValue::Str("in_raid".into()), MpValue::Bool(true)),
+            (MpValue::Str("size".into()), MpValue::UInt(25)),
+            (MpValue::Str("roster_rev".into()), MpValue::UInt(15)),
+            (MpValue::Str("reason".into()), MpValue::Str("group_roster_update".into())),
+            (MpValue::Str("wow_ms".into()), MpValue::UInt(445_000)),
+        ]),
+        5,
+        0,
+    );
+    assert_eq!(gc.size, 25);
+
+    let rt = decode_raid_target_changed_event(
+        &MpValue::Map(vec![
+            (
+                MpValue::Str("targets".into()),
+                MpValue::Map(vec![(MpValue::Str("raid1".into()), MpValue::UInt(8))]),
+            ),
+            (MpValue::Str("wow_ms".into()), MpValue::UInt(445_500)),
+        ]),
+        6,
+        0,
+    );
+    assert_eq!(rt.targets.get("raid1"), Some(&8));
+
+    let rc = decode_ready_check_event(
+        &MpValue::Map(vec![
+            (MpValue::Str("phase".into()), MpValue::Str("confirm".into())),
+            (MpValue::Str("unit".into()), MpValue::Str("raid2".into())),
+            (MpValue::Str("name".into()), MpValue::Str("温文爾雅 内斯塔".into())),
+            (MpValue::Str("ready".into()), MpValue::Bool(true)),
+            (MpValue::Str("wow_ms".into()), MpValue::UInt(446_000)),
+        ]),
+        7,
+        0,
+    );
+    assert_eq!(rc.ready, Some(true));
+
+    // 6. Secret-piercing `dom_rt` & `dom_rtm` Glyph raid target icons (party/raid/target/focus/nameplates) + `dom_boss` 8th col icon
+    let mut rt_mods = BTreeMap::new();
+    rt_mods.insert(
+        "dom_rt".to_string(),
+        glyph_mod(
+            true,
+            &[
+                &["r1", "6", "", "", "", "", "", ""],
+                &["tf", "7", "5", "", "", "", "", ""],
+            ],
+        ),
+    );
+    rt_mods.insert(
+        "dom_rtm".to_string(),
+        glyph_mod(
+            true,
+            &[
+                &["8", "nameplate3", "瑞文戴尔男爵", "1", "120000", "200000"],
+                &["7", "target", "图萨丁暗影法师", "1", "8000", "10000"],
+                &["7", "nameplate5", "图萨丁暗影法师", "1", "8000", "10000"], // dup icon 7 -> target wins over nameplate5
+                &["5", "focus", "哀嚎的女妖", "1", "5000", "5000"],
+            ],
+        ),
+    );
+    rt_mods.insert(
+        "dom_boss".to_string(),
+        glyph_mod(
+            true,
+            &[&[
+                "b1",
+                "拉格纳罗斯",
+                "Kootain Sundowner",
+                "700000",
+                "1000000",
+                "80",
+                "100",
+                "8",
+            ]],
+        ),
+    );
+    let d_rt = store.apply_glyph_delta(true, &rt_mods, &[]);
+    assert!(d_rt.changed.contains(CapMask::SOCIAL_GROUP));
+    assert!(d_rt.changed.contains(CapMask::COMBAT_BOSS));
+    let grp_after = store.group.as_ref().unwrap();
+    assert_eq!(grp_after.members[0].raid_target_icon, 6);
+    assert_eq!(grp_after.raid_targets.get("raid1"), Some(&6));
+    assert_eq!(grp_after.raid_targets.get("nameplate3"), Some(&8));
+    assert_eq!(grp_after.raid_targets.get("target"), Some(&7));
+    assert_eq!(grp_after.raid_targets.get("focus"), Some(&5));
+    // marked_units deduplicated by icon (8 -> 7 -> 6 -> 5)
+    assert_eq!(grp_after.marked_units.len(), 4);
+    assert_eq!(grp_after.marked_units[0].icon, 8);
+    assert_eq!(grp_after.marked_units[0].name, "瑞文戴尔男爵");
+    assert_eq!(grp_after.marked_units[0].unit, "nameplate3");
+    assert!(grp_after.marked_units[0].hostile);
+    assert_eq!(grp_after.marked_units[0].hp, Some(120_000));
+    assert_eq!(grp_after.marked_units[1].icon, 7);
+    assert_eq!(grp_after.marked_units[1].unit, "target");
+    assert_eq!(grp_after.marked_units[2].icon, 6);
+    assert_eq!(grp_after.marked_units[2].unit, "raid1");
+    assert_eq!(grp_after.marked_units[3].icon, 5);
+    assert_eq!(grp_after.marked_units[3].name, "哀嚎的女妖");
+    let rt_events = store.drain_raid_target_events();
+    assert_eq!(rt_events.len(), 1);
+    assert_eq!(rt_events[0].targets.get("nameplate3"), Some(&8));
+    // Re-applying identical dom_rt/dom_rtm emits 0 duplicate events; identical Lua map also deduplicates
+    let _ = store.apply_glyph_delta(true, &rt_mods, &[]);
+    assert!(store.drain_raid_target_events().is_empty());
+    assert!(!store.note_lua_raid_targets(&rt_events[0].targets));
+    // Boss 8th column icon
+    assert_eq!(store.boss.as_ref().unwrap().bosses[0].raid_target_icon, 8);
+
+    // 7. Selectors, snapshot serialization, and epoch reset
+    assert_eq!(CapMask::from_selector("combat.boss"), Some(CapMask::COMBAT_BOSS));
+    assert_eq!(CapMask::from_selector("social"), Some(CapMask::SOCIAL_ALL));
+    assert_eq!(CapMask::from_selector("social.group"), Some(CapMask::SOCIAL_GROUP));
+    let snap = store.build_snapshot(CapMask::ALL);
+    assert!(snap.combat.as_ref().unwrap().boss.is_some());
+    assert!(snap.social.as_ref().unwrap().group.is_some());
+
+    let d_epoch = store.on_epoch_changed();
+    assert!(d_epoch.removed.contains(CapMask::COMBAT_BOSS));
+    assert!(d_epoch.removed.contains(CapMask::SOCIAL_GROUP));
+}

@@ -60,3 +60,26 @@ WowDomains.RegisterApp({
     defaultEnabled = false,
     deps = { "auction.read", "auction.trade" },
 })
+
+WowDomains.RegisterApp({
+    id = "demo.raid",
+    name = "团本底座验证",
+    version = "0.1.0",
+    description = "验证 combat.boss / combat.log / combat.events / combat.meter / social.group 与 world.zone",
+    defaultEnabled = false,
+    deps = {
+        "combat.vitals",
+        "combat.auras",
+        "combat.casting",
+        "combat.cooldowns",
+        "combat.events",
+        "combat.log",
+        "combat.meter",
+        "combat.boss",
+        "social.group",
+        "world.zone",
+    },
+    getStatus = function()
+        return "团本底座验证就绪"
+    end,
+})

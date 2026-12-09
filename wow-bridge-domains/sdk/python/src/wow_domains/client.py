@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_DOMAIN_NAMES = ("core", "combat", "world", "inventory", "auction")
+_DOMAIN_NAMES = ("core", "combat", "world", "inventory", "auction", "social")
 _ADAPTER_LOCK = Lock()
 _DEPENDENCY_CODES = {"CORE_HUB_UNAVAILABLE", "DOMAIN_NOT_LOADED", "CAPABILITY_NOT_ACTIVE"}
 _EXTENSION_CODES = {"NO_EXTENSION", "UNKNOWN_CHANNEL"}
@@ -352,6 +352,7 @@ class WowDomainsClient:
         from wow_domains.combat import CombatDomain
         from wow_domains.core import CoreDomain
         from wow_domains.inventory import InventoryDomain
+        from wow_domains.social import SocialDomain
         from wow_domains.world import WorldDomain
 
         self.domains = tuple(dict.fromkeys((domains,) if isinstance(domains, str) else domains))
@@ -372,6 +373,7 @@ class WowDomainsClient:
         self.world = WorldDomain(self, check_on_init=False)
         self.inventory = InventoryDomain(self, check_on_init=False)
         self.auction = AuctionDomain(self, check_on_init=False)
+        self.social = SocialDomain(self, check_on_init=False)
 
     def __enter__(self) -> WowDomainsClient:
         self.connect()

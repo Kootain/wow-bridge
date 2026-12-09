@@ -90,7 +90,7 @@ local function refreshHubCache(shouldPushStream)
     -- Positional array: [schema_ver, character, realm, flags_mask] (~18B)
     CoreDomain.hubCache = {
         WowDomains.SCHEMA_VERSION,
-        Util.SafeStr(UnitName, "player"),
+        Util.SafeUnitName("player"),
         realmName,
         buildHubFlags(),
     }

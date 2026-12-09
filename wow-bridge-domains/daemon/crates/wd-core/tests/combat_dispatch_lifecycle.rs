@@ -1724,3 +1724,279 @@ fn cast_or_gcd_ack_ignores_unrelated_spell_events_and_matches_target_by_id_or_na
     assert_eq!(r2[0].outcome, DispatchOutcome::Confirmed);
     assert_eq!(r2[0].ack_source.as_deref(), Some("cast_succeeded"));
 }
+
+#[test]
+fn hardcast_interrupt_retry_does_not_starve_and_tracks_gcd_rollback_and_target_death_cancels_inflight() {
+    let mut disp = CombatDispatcher::new();
+    disp.configure(DispatchPolicy::default(), Some(mage_actionbars()));
+    let mut store = ready_combat_store("Mob A");
+
+    let mut req_id = 1u64;
+    let mut alloc = || {
+        let id = req_id;
+        req_id += 1;
+        id
+    };
+    let mut actions = Vec::new();
+    let t0 = Instant::now();
+
+    // 1. Simulate Arcane Blast (1239700) just started: elapsed=50ms, rem=1450ms, GCD=1.5s
+    let casting_payload = minipack::encode(
+        &MpValue::Array(vec![
+            MpValue::UInt(1),        // flags: player casting
+            MpValue::UInt(1239700),  // spell_id
+            MpValue::Str("奥术冲击".into()),
+            MpValue::UInt(1000),
+            MpValue::UInt(2500),
+            MpValue::UInt(0),
+            MpValue::Str("".into()),
+            MpValue::UInt(50),
+            MpValue::UInt(1450),
+            MpValue::UInt(1500),
+        ]),
+        true,
+    );
+    store.apply_state_slots(&[StateSlotEntry {
+        ns: "domain.combat".into(),
+        name: "casting".into(),
+        ns_id: 2,
+        slot_id: 2,
+        codec: CodecKind::MiniPack,
+        payload: casting_payload,
+    }]);
+    let mut cd_map = BTreeMap::new();
+    cd_map.insert(
+        "dom_cd".into(),
+        GlyphModuleState {
+            complete: true,
+            rows: vec![vec![
+                Some("gcd".into()),
+                Some("GCD".into()),
+                Some("1.5s".into()),
+                Some("".into()),
+            ]],
+        },
+    );
+    let cd_delta = store.apply_glyph_delta(true, &cd_map, &[]);
+    disp.on_store_updated(
+        &store,
+        cd_delta,
+        t0,
+        UplinkMode::Interactive,
+        false,
+        &mut alloc,
+        &mut actions,
+    );
+
+    // 2. Submit hardcast InterruptAndCast for Arcane Missiles (10212) with 1 retry @ 100ms
+    actions.clear();
+    let mut am_int = simple_intent(
+        801,
+        ActionTarget::Spell {
+            spell_id: 10212,
+            spell_name: Some("奥术飞弹".into()),
+        },
+        FireTiming::InterruptAndCast,
+        AckExpectation::CastOrGcd,
+    );
+    am_int.max_retries = 1;
+    am_int.retry_interval_ms = 100;
+    am_int.cancel_guard = Some(CancelGuard {
+        expected_casting_spell_id: Some(1239700),
+        max_elapsed_ms: Some(450),
+        min_remaining_ms: Some(800),
+        is_channel_cancel: false,
+        fallback_to_sqw_if_too_late: true,
+    });
+    let ack = disp.submit(
+        1,
+        am_int,
+        &store,
+        t0 + Duration::from_millis(5),
+        UplinkMode::Interactive,
+        true,
+        false,
+        &mut alloc,
+        &mut actions,
+    );
+    assert!(ack.accepted);
+    let p1 = extract_presses(&actions);
+    assert_eq!(p1.len(), 1);
+    actions.clear();
+    disp.on_press_key_result(
+        p1[0].0,
+        ResponseStatus::Ok,
+        None,
+        &store,
+        t0 + Duration::from_millis(15),
+        UplinkMode::Interactive,
+        false,
+        &mut alloc,
+        &mut actions,
+    );
+
+    // Press #1 cancels Arcane Blast -> GCD rolls back from 1.5s to 0.0s
+    cd_map.insert(
+        "dom_cd".into(),
+        GlyphModuleState {
+            complete: true,
+            rows: vec![vec![
+                Some("gcd".into()),
+                Some("GCD".into()),
+                Some("0".into()),
+                Some("".into()),
+            ]],
+        },
+    );
+    let cd_zero = store.apply_glyph_delta(true, &cd_map, &[]);
+    disp.on_store_updated(
+        &store,
+        cd_zero,
+        t0 + Duration::from_millis(50),
+        UplinkMode::Interactive,
+        false,
+        &mut alloc,
+        &mut actions,
+    );
+    assert!(extract_receipts(&actions).is_empty());
+
+    // 3. Retry MUST fire promptly at ~120ms (NOT starved by 1500ms sqw_grace!)
+    disp.on_tick(
+        &store,
+        t0 + Duration::from_millis(125),
+        UplinkMode::Interactive,
+        false,
+        &mut alloc,
+        &mut actions,
+    );
+    let p2 = extract_presses(&actions);
+    assert_eq!(
+        p2.len(),
+        1,
+        "hardcast InterruptAndCast retry must fire at retry_interval_ms, not wait 1500ms"
+    );
+    actions.clear();
+    disp.on_press_key_result(
+        p2[0].0,
+        ResponseStatus::Ok,
+        None,
+        &store,
+        t0 + Duration::from_millis(135),
+        UplinkMode::Interactive,
+        false,
+        &mut alloc,
+        &mut actions,
+    );
+
+    // 4. New Arcane Missiles raises GCD from 0.0s -> 1.5s -> baseline tracked 0.0s, so gcd_refresh matches!
+    cd_map.insert(
+        "dom_cd".into(),
+        GlyphModuleState {
+            complete: true,
+            rows: vec![vec![
+                Some("gcd".into()),
+                Some("GCD".into()),
+                Some("1.5s".into()),
+                Some("".into()),
+            ]],
+        },
+    );
+    let cd_new = store.apply_glyph_delta(true, &cd_map, &[]);
+    disp.on_store_updated(
+        &store,
+        cd_new,
+        t0 + Duration::from_millis(160),
+        UplinkMode::Interactive,
+        false,
+        &mut alloc,
+        &mut actions,
+    );
+    let r = extract_receipts(&actions);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].intent_id, 801);
+    assert_eq!(r[0].outcome, DispatchOutcome::Confirmed);
+    assert_eq!(r[0].ack_source.as_deref(), Some("gcd_refresh"));
+    assert_eq!(r[0].retries_used, 1);
+
+    // 5. Target dies while intent is in AwaitingAck -> immediately cancels to Idle instead of blocking 1.4s!
+    actions.clear();
+    let ack2 = disp.submit(
+        1,
+        simple_intent(
+            802,
+            ActionTarget::Spell {
+                spell_id: 10199,
+                spell_name: Some("火焰冲击".into()),
+            },
+            FireTiming::Immediate,
+            AckExpectation::CastOrGcd,
+        ),
+        &store,
+        t0 + Duration::from_millis(200),
+        UplinkMode::Interactive,
+        true,
+        false,
+        &mut alloc,
+        &mut actions,
+    );
+    assert!(ack2.accepted);
+    let p3 = extract_presses(&actions);
+    assert_eq!(p3.len(), 1);
+    actions.clear();
+    disp.on_press_key_result(
+        p3[0].0,
+        ResponseStatus::Ok,
+        None,
+        &store,
+        t0 + Duration::from_millis(210),
+        UplinkMode::Interactive,
+        false,
+        &mut alloc,
+        &mut actions,
+    );
+    assert_eq!(disp.status().state, "awaiting_ack");
+
+    // Set target_dead flag (bit 3 => 21 | 8 = 29)
+    let dead_meta = minipack::encode(
+        &MpValue::Array(vec![
+            MpValue::UInt(29),
+            MpValue::UInt(0),
+            MpValue::UInt(10000),
+            MpValue::UInt(10000),
+            MpValue::UInt(50000),
+            MpValue::UInt(0),
+            MpValue::int(-1),
+            MpValue::int(-1),
+            MpValue::int(0),
+            MpValue::Str("Mob A".into()),
+        ]),
+        true,
+    );
+    let dead_delta = store.apply_state_slots(&[StateSlotEntry {
+        ns: "domain.combat".into(),
+        name: "vitals_meta".into(),
+        ns_id: 2,
+        slot_id: 1,
+        codec: CodecKind::MiniPack,
+        payload: dead_meta,
+    }]);
+    actions.clear();
+    disp.on_store_updated(
+        &store,
+        dead_delta,
+        t0 + Duration::from_millis(240),
+        UplinkMode::Interactive,
+        false,
+        &mut alloc,
+        &mut actions,
+    );
+    assert_eq!(disp.status().state, "idle");
+    let r_cancel = extract_receipts(&actions);
+    assert_eq!(r_cancel.len(), 1);
+    assert_eq!(r_cancel[0].intent_id, 802);
+    assert_eq!(r_cancel[0].outcome, DispatchOutcome::Canceled);
+    assert_eq!(
+        r_cancel[0].detail.as_deref(),
+        Some("target_guardrail_lost:TARGET_DEAD")
+    );
+}

@@ -218,6 +218,7 @@ pub struct CooldownsState {
 #[serde(default)]
 pub struct CombatStateEvent {
     pub entered: bool,
+    pub wow_ms: i64,
     pub seq: u16,
     pub lost: u16,
 }
@@ -230,7 +231,9 @@ pub struct EncounterEvent {
     pub encounter_id: i64,
     pub name: String,
     pub difficulty_id: i64,
+    pub group_size: i32,
     pub success: Option<bool>,
+    pub wow_ms: i64,
     pub seq: u16,
     pub lost: u16,
 }
@@ -240,8 +243,105 @@ pub struct EncounterEvent {
 #[serde(default)]
 pub struct PlayerDeadEvent {
     pub alive: bool,
+    pub wow_ms: i64,
     pub seq: u16,
     pub lost: u16,
+}
+
+/// Decoded `combat.boss_alert` event (boss emotes, whispers, and monster yells).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BossAlertEvent {
+    pub kind: String,
+    pub sender: String,
+    pub text: String,
+    pub wow_ms: i64,
+    pub seq: u16,
+    pub lost: u16,
+}
+
+/// Decoded `combat.countdown` event (`START_TIMER` / `/countdown`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CountdownEvent {
+    pub timer_type: i32,
+    pub duration_sec: i32,
+    pub total_sec: i32,
+    pub wow_ms: i64,
+    pub seq: u16,
+    pub lost: u16,
+}
+
+/// Decoded `combat.boss_engage` event (`INSTANCE_ENCOUNTER_ENGAGE_UNIT`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BossEngageEvent {
+    pub active_units: Vec<String>,
+    pub wow_ms: i64,
+    pub seq: u16,
+    pub lost: u16,
+}
+
+/// Active cast/channel reading for a single boss unit (`boss1`..`boss5`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BossCastInfo {
+    pub kind: String,
+    pub spell_name: String,
+    pub remaining_sec: Option<f64>,
+    pub remaining_text: String,
+    pub not_interruptible: Option<bool>,
+}
+
+/// Complete real-time state for a single active boss unit (`boss1`..`boss5`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BossUnitState {
+    pub unit: String,
+    pub index: u8,
+    pub exists: bool,
+    pub dead: bool,
+    pub name: String,
+    pub target_name: String,
+    pub raid_target_icon: i32,
+    pub hp: Option<i64>,
+    pub hp_max: Option<i64>,
+    pub power: Option<i64>,
+    pub power_max: Option<i64>,
+    pub power_type: i32,
+    pub alt_power: Option<i64>,
+    pub alt_power_max: Option<i64>,
+    pub casting: Option<BossCastInfo>,
+    pub buffs: AuraGroupSnapshot,
+    pub debuffs: AuraGroupSnapshot,
+}
+
+impl BossUnitState {
+    pub fn hp_pct(&self) -> Option<f64> {
+        let (hp, max) = (self.hp?, self.hp_max?);
+        if max <= 0 {
+            return None;
+        }
+        Some((hp as f64 / max as f64) * 100.0)
+    }
+
+    pub fn power_pct(&self) -> Option<f64> {
+        let (pw, max) = (self.power?, self.power_max?);
+        if max <= 0 {
+            return None;
+        }
+        Some((pw as f64 / max as f64) * 100.0)
+    }
+}
+
+/// Decoded `combat.boss` state merging `State("boss_meta")`, `dom_boss`, `dom_bcast`, and `dom_b1b/d..dom_b5b/d`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BossesState {
+    pub bosses: Vec<BossUnitState>,
+    pub available: bool,
+    pub complete: bool,
+    pub wow_ms: i64,
 }
 
 /// Decoded `combat.log` state merging `State("log_filter")` and `GlyphModule("dom_clog")`.
@@ -259,6 +359,9 @@ pub struct CombatLogState {
     pub timestamp: bool,
     pub full_text: bool,
     pub is_temp_filter: bool,
+    pub unit_braces: bool,
+    pub spell_braces: bool,
+    pub item_braces: bool,
     pub dropped_in_addon: u64,
     pub last_seq: u64,
     pub available: bool,
@@ -270,6 +373,7 @@ pub struct CombatLogState {
 #[serde(default)]
 pub struct CombatLogEntryEvent {
     pub seq: u64,
+    pub wow_ms: i64,
     pub lost: u32,
     pub text: String,
     pub received_at_ns: u64,

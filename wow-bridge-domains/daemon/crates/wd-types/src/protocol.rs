@@ -3,10 +3,11 @@ use serde_json::{Map, Value};
 
 use crate::auction::AuctionStatusState;
 use crate::combat::{
-    AurasState, CastingState, CombatLogState, CooldownsState, MeterState, VitalsState,
+    AurasState, BossesState, CastingState, CombatLogState, CooldownsState, MeterState, VitalsState,
 };
 use crate::core::{ExternalClientInfo, HubState, WriteLockStatus};
 use crate::inventory::SummaryState;
+use crate::social::GroupState;
 use crate::world::{NavState, ZoneState};
 
 pub const CHANNEL_DOMAIN_SUBSCRIBE: &str = "domain.subscribe";
@@ -311,6 +312,8 @@ pub struct CombatStateSection {
     pub log: Option<CombatLogState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meter: Option<MeterState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boss: Option<BossesState>,
 }
 
 impl CombatStateSection {
@@ -321,6 +324,7 @@ impl CombatStateSection {
             && self.cooldowns.is_none()
             && self.log.is_none()
             && self.meter.is_none()
+            && self.boss.is_none()
     }
 }
 
@@ -368,6 +372,20 @@ impl AuctionStateSection {
     }
 }
 
+/// `social` section inside `domain.snapshot` / `domain.delta`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SocialStateSection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupState>,
+}
+
+impl SocialStateSection {
+    pub fn is_empty(&self) -> bool {
+        self.group.is_none()
+    }
+}
+
 /// Shared payload format for `ExtEvent("domain.snapshot")` and `ExtEvent("domain.delta")`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -385,6 +403,8 @@ pub struct DomainStatePayload {
     pub inventory: Option<InventoryStateSection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auction: Option<AuctionStateSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub social: Option<SocialStateSection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<String>,
 }
@@ -396,6 +416,7 @@ impl DomainStatePayload {
             || self.world.as_ref().is_some_and(|s| !s.is_empty())
             || self.inventory.as_ref().is_some_and(|s| !s.is_empty())
             || self.auction.as_ref().is_some_and(|s| !s.is_empty())
+            || self.social.as_ref().is_some_and(|s| !s.is_empty())
             || !self.removed.is_empty()
     }
 }

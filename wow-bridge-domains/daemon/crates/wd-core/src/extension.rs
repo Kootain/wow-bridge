@@ -24,15 +24,19 @@ use crate::cache::{build_cache_key, default_ttl_ms, QueryWaiter, SharedQueryCach
 use crate::clients::ClientTracker;
 use crate::combat_dispatch::CombatDispatcher;
 use crate::decoder::combat::{
-    decode_cast_event, decode_combat_state_event, decode_encounter_event, decode_meter_reset_event,
-    decode_meter_updated_event, decode_player_dead_event,
+    decode_boss_alert_event, decode_boss_engage_event, decode_cast_event,
+    decode_combat_state_event, decode_countdown_event, decode_encounter_event,
+    decode_meter_reset_event, decode_meter_updated_event, decode_player_dead_event,
 };
 use crate::decoder::core::decode_app_changed_event;
 use crate::decoder::inventory::{
     decode_inventory_changed_event, decode_loot_item_event, decode_loot_money_event,
 };
+use crate::decoder::social::{
+    decode_group_changed_event, decode_raid_target_changed_event, decode_ready_check_event,
+};
 use crate::decoder::{json_to_mp, mp_to_json};
-use crate::store::DomainStore;
+use crate::store::{now_unix_ns, DomainStore};
 use crate::subscriptions::SubscriptionManager;
 use crate::write_arbiter::{map_response_status, WriteArbiter, WriteRequest};
 
@@ -345,6 +349,18 @@ impl WowDomainsExtension {
         }
 
         let local_req_id = self.alloc_local_req_id();
+        let client_name = self.clients.client_name(client_id);
+        info!(
+            client_id,
+            client_name = %client_name,
+            local_req_id,
+            domain = %req.domain,
+            capability = %req.capability,
+            method = %req.method,
+            cache_policy = ?req.cache_policy,
+            auto_interactive = req.auto_interactive,
+            "dispatching uplink domain.get query"
+        );
         if req.auto_interactive {
             self.arbiter
                 .acquire_internal_ref(ctx.uplink_mode, ctx.actions);
@@ -420,6 +436,15 @@ impl WowDomainsExtension {
 
         let params_minipack = minipack::encode(&json_to_mp(&req.params), true);
         let client_name = self.clients.client_name(client_id);
+        info!(
+            client_id,
+            client_name = %client_name,
+            domain = %req.domain,
+            capability = %req.capability,
+            method = %req.method,
+            auto_interactive = req.auto_interactive,
+            "enqueued uplink domain.action"
+        );
         let write_req = WriteRequest {
             client_id,
             client_req_id,
@@ -741,6 +766,42 @@ impl WowDomainsExtension {
                     data: serde_json::to_value(ev).unwrap_or(Value::Null),
                 })
             }
+            ("domain.combat", "boss.alert") => {
+                let ev = decode_boss_alert_event(&val, seq, lost);
+                Some(DomainEventEnvelope {
+                    event: "combat.boss_alert".into(),
+                    domain: "combat".into(),
+                    capability: "events".into(),
+                    seq,
+                    lost,
+                    received_at_ns,
+                    data: serde_json::to_value(ev).unwrap_or(Value::Null),
+                })
+            }
+            ("domain.combat", "countdown") => {
+                let ev = decode_countdown_event(&val, seq, lost);
+                Some(DomainEventEnvelope {
+                    event: "combat.countdown".into(),
+                    domain: "combat".into(),
+                    capability: "events".into(),
+                    seq,
+                    lost,
+                    received_at_ns,
+                    data: serde_json::to_value(ev).unwrap_or(Value::Null),
+                })
+            }
+            ("domain.combat", "boss.engage") => {
+                let ev = decode_boss_engage_event(&val, seq, lost);
+                Some(DomainEventEnvelope {
+                    event: "combat.boss_engage".into(),
+                    domain: "combat".into(),
+                    capability: "events".into(),
+                    seq,
+                    lost,
+                    received_at_ns,
+                    data: serde_json::to_value(ev).unwrap_or(Value::Null),
+                })
+            }
             ("domain.combat", "meter.updated") => {
                 self.cache.invalidate_combat_meter();
                 let ev = decode_meter_updated_event(&val, seq, lost);
@@ -874,6 +935,48 @@ impl WowDomainsExtension {
                     lost,
                     received_at_ns,
                     data: mp_to_json(&val),
+                })
+            }
+            ("domain.social", "group.changed") => {
+                self.cache.invalidate_social();
+                let ev = decode_group_changed_event(&val, seq, lost);
+                Some(DomainEventEnvelope {
+                    event: "social.group_changed".into(),
+                    domain: "social".into(),
+                    capability: "group".into(),
+                    seq,
+                    lost,
+                    received_at_ns,
+                    data: serde_json::to_value(ev).unwrap_or(Value::Null),
+                })
+            }
+            ("domain.social", "raid_target.changed") => {
+                self.cache.invalidate_social();
+                let ev = decode_raid_target_changed_event(&val, seq, lost);
+                if self.store.note_lua_raid_targets(&ev.targets) {
+                    Some(DomainEventEnvelope {
+                        event: "social.raid_target_changed".into(),
+                        domain: "social".into(),
+                        capability: "group".into(),
+                        seq,
+                        lost,
+                        received_at_ns,
+                        data: serde_json::to_value(ev).unwrap_or(Value::Null),
+                    })
+                } else {
+                    None
+                }
+            }
+            ("domain.social", "ready_check") => {
+                let ev = decode_ready_check_event(&val, seq, lost);
+                Some(DomainEventEnvelope {
+                    event: "social.ready_check".into(),
+                    domain: "social".into(),
+                    capability: "group".into(),
+                    seq,
+                    lost,
+                    received_at_ns,
+                    data: serde_json::to_value(ev).unwrap_or(Value::Null),
                 })
             }
             _ => None,
@@ -1022,6 +1125,20 @@ impl DaemonExtension for WowDomainsExtension {
                     self.subs
                         .publish_event(&envelope, self.store.rev(), ctx.actions);
                 }
+                for rt_ev in self.store.drain_raid_target_events() {
+                    self.cache.invalidate_social();
+                    let envelope = DomainEventEnvelope {
+                        event: "social.raid_target_changed".into(),
+                        domain: "social".into(),
+                        capability: "group".into(),
+                        seq: rt_ev.seq,
+                        lost: rt_ev.lost,
+                        received_at_ns: now_unix_ns(),
+                        data: serde_json::to_value(&rt_ev).unwrap_or(Value::Null),
+                    };
+                    self.subs
+                        .publish_event(&envelope, self.store.rev(), ctx.actions);
+                }
                 let mut next_id = self.next_local_req_id;
                 self.dispatcher.on_store_updated(
                     &self.store,
@@ -1058,6 +1175,20 @@ impl DaemonExtension for WowDomainsExtension {
                         lost: entry.lost.min(u32::from(u16::MAX)) as u16,
                         received_at_ns: entry.received_at_ns,
                         data: serde_json::to_value(&entry).unwrap_or(Value::Null),
+                    };
+                    self.subs
+                        .publish_event(&envelope, self.store.rev(), ctx.actions);
+                }
+                for rt_ev in self.store.drain_raid_target_events() {
+                    self.cache.invalidate_social();
+                    let envelope = DomainEventEnvelope {
+                        event: "social.raid_target_changed".into(),
+                        domain: "social".into(),
+                        capability: "group".into(),
+                        seq: rt_ev.seq,
+                        lost: rt_ev.lost,
+                        received_at_ns: now_unix_ns(),
+                        data: serde_json::to_value(&rt_ev).unwrap_or(Value::Null),
                     };
                     self.subs
                         .publish_event(&envelope, self.store.rev(), ctx.actions);

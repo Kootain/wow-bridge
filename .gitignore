@@ -15,3 +15,5 @@ __pycache__/
 *.log
 daemon.json
 .deploy.local.json
+/wow-bridge-domains/logs/
+/wow-bridge-domains/sdk/logs/

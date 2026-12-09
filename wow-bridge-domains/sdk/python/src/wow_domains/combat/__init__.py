@@ -6,6 +6,7 @@ from typing import Any
 
 from wow_domains.base import DomainBase
 from wow_domains.combat.auras import AuraEntry, AuraGroupSnapshot, AuraState, CombatAuras
+from wow_domains.combat.boss import BossCastInfo, BossUnitState, BossesState, CombatBoss
 from wow_domains.combat.casting import CastEvent, CastingState, CombatCasting
 from wow_domains.combat.cooldowns import CombatCooldowns, CooldownEntry, CooldownsState
 from wow_domains.combat.dispatch import (
@@ -24,7 +25,15 @@ from wow_domains.combat.dispatch import (
     FireTiming,
     KeySpec,
 )
-from wow_domains.combat.events import CombatEvents, CombatStateEvent, EncounterEvent, PlayerDeadEvent
+from wow_domains.combat.events import (
+    BossAlertEvent,
+    BossEngageEvent,
+    CombatEvents,
+    CombatStateEvent,
+    CountdownEvent,
+    EncounterEvent,
+    PlayerDeadEvent,
+)
 from wow_domains.combat.log import CombatLog, CombatLogEntryEvent, CombatLogState
 from wow_domains.combat.meter import (
     CombatMeter,
@@ -67,6 +76,7 @@ class CombatDomain(DomainBase):
         self._events: CombatEvents | None = None
         self._log: CombatLog | None = None
         self._meter: CombatMeter | None = None
+        self._boss: CombatBoss | None = None
         self._dispatch: CombatDispatch | None = None
 
     def _cap_kwargs(self) -> dict[str, bool]:
@@ -119,6 +129,12 @@ class CombatDomain(DomainBase):
         return self._meter
 
     @property
+    def boss(self) -> CombatBoss:
+        if self._boss is None:
+            self._boss = CombatBoss(self._source, **self._cap_kwargs())
+        return self._boss
+
+    @property
     def dispatch(self) -> CombatDispatch:
         if self._dispatch is None:
             self._dispatch = CombatDispatch(self._source, **self._cap_kwargs())
@@ -133,11 +149,17 @@ __all__ = [
     "AuraEntry",
     "AuraGroupSnapshot",
     "AuraState",
+    "BossAlertEvent",
+    "BossCastInfo",
+    "BossEngageEvent",
+    "BossUnitState",
+    "BossesState",
     "CancelGuard",
     "CastEvent",
     "CastIntent",
     "CastingState",
     "CombatAuras",
+    "CombatBoss",
     "CombatCasting",
     "CombatCooldowns",
     "CombatDispatch",
@@ -152,6 +174,7 @@ __all__ = [
     "CombatVitals",
     "CooldownEntry",
     "CooldownsState",
+    "CountdownEvent",
     "DispatchOutcome",
     "DispatchPolicy",
     "DispatchReceipt",

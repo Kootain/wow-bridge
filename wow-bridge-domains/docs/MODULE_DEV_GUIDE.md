@@ -234,6 +234,14 @@ C:\Users\admin\anaconda3\envs\py313\python.exe .\wow-bridge-domains\scripts\run_
 
 ### 5.2 WoW 12.x（含 `_forever_`）API 与 Secret 怪癖
 
+- **[2026-12-08] [`_forever_` / 全域单位名] `UnitName` / `UnitFullName` 仅返回首名，完整「姓 名」必须走 `GetUnitName(unit, false)`**
+  - **现象**：`_forever_` 角色名为 `First Last`（如 `Kootain Sundowner`），实机验证 `UnitName("player")`、`UnitFullName("player")`、`UnitPVPName("player")` 均仅返回 `Kootain`，唯有 `GetUnitName("player", false)` 返回完整 `Kootain Sundowner`。
+  - **解法**：所有域统一通过 `WowDomains.Util.SafeUnitName(unit)` 读取单位展示名（优先 `GetUnitName(unit, false)` 并剥离跨服 ` (*)` 后缀，Secret 透传路径同样优先 `GetUnitName`）。
+
+- **[2026-12-08] [`wb-glyph` / `combat.log`] 暴雪灰字动词 `RGB(138)` 贴边与生僻字/繁体字空洞丢行**
+  - **现象**：即使在原生「战斗记录 → 颜色」中关闭所有彩色标记和高亮，中文动词（`获得/消失/堆叠`）仍被硬编码渲染为 `RGB(138, 138, 138)`，紧贴 `wb-glyph` 原 `THRESHOLD = 128` 边缘；同时 `_forever_` 角色名带空格及 GB2312 字库外字符（如 `乚/噽/爾`）会画出非 `adv` 整数倍宽度的纯黑空洞，触发 `code == 0` 提前终止导致整行 `dom_clog` 丢弃。
+  - **解法**：`wb-glyph/src/reader.rs` 将 `THRESHOLD` 降至 `80`，并实现像素级 `resync_after_gap`（遇 `code == 0` 或不可解字形后向前扫描至下一个经双重确认的精确 CRC 字形或 `§`，填入 `?` 占位符继续解码）；原生过滤器建议全开「显示括号」（`unit_braces`/`spell_braces`/`item_braces`）以隔离带空格角色名，并由 `social.group.match_wildcard_name` 还原带 `?` 的角色名。
+
 - **[2026-12-07] [`combat.log`] `COMBAT_LOG_MESSAGE` `|K` 穿透、后台保活与 `ApplyFilterSettings` 保护弹窗**
   - **现象**：`_forever_` 实机验证中，注册 `COMBAT_LOG_EVENT_UNFILTERED` 会弹保护窗；`C_CombatLog.ApplyFilterSettings(...)` 即便脱战期也会弹保护窗；切回「综合」页签时 `Blizzard_CombatLog` 的 `OnHide` 会关闭过滤事件流；此外爆发期若直接覆写字形槽位会漏行，且 `RefilterEntries()` 会补发 `order == Enum.CombatLogMessageOrder.Oldest` 历史行。
   - **解法**：
@@ -302,3 +310,13 @@ C:\Users\admin\anaconda3\envs\py313\python.exe .\wow-bridge-domains\scripts\run_
 - **[2026-12-02] [实机联调环境] 拖动缩放 WoW 窗口后 `daemon` 可能停在 `Searching`**
   - **现象**：运行中拖动改变 WoW 窗口尺寸后，WGC 捕获尺寸变化可能导致信标失锁并持续 `Searching`。
   - **解法** 优先使用窗口化全屏（Borderless Windowed）。改变窗口大小后若持续失锁，重启当前使用的 `wow-domains-daemon.exe` 并在游戏内执行 `/reload`，观察信标重新进入 `Locked`。
+
+- **[2026-12-08] [`_forever_` 实机] 副本内 `GetRaidTargetIndex(unit)` 返回 Secret Value、`/countdown` 触发 `START_PLAYER_COUNTDOWN`、行首团队标记图标不可在 UI 关闭**
+  - **现象**：
+    1. 副本内 `GetRaidTargetIndex(unit)` 返回 Secret Value，`Util.SafeNumOrNil` 会返回 `nil`；
+    2. 玩家执行 `/countdown N` 触发的是 `START_PLAYER_COUNTDOWN` / `CANCEL_PLAYER_COUNTDOWN`，而非仅 `START_TIMER`；
+    3. `_forever_` 战斗记录 UI 未提供关闭 `unitIcons` 的复选框，带标记单位作为行首来源时会在 `dom_clog` 渲染 14×14 图标贴图。
+  - **解法**：
+    1. `WowBridgeDomains_Social/Group.lua` 通过紧凑 `GlyphModule("dom_rt")`（每行 7 单位，覆盖 `player`/`party1..4`/`raid1..40`/`target`/`focus`）将 `GetRaidTargetIndex(unit)` 原始值直接 `SetText` 渲染，`wd-core` 解码回填 `members[].raid_target_icon` / `raid_targets` 并合成 `social.raid_target_changed`；`Boss.lua` 在 `dom_boss` 第 8 列同步导出 `boss1..5` 标记号。
+    2. `WowBridgeDomains_Combat/Events.lua` 同时监听 `START_TIMER`、`START_PLAYER_COUNTDOWN`、`CANCEL_PLAYER_COUNTDOWN`（300ms 去重）。
+    3. Layer 1 `wb-glyph/src/reader.rs` 对字段首字符要求精确后继/`§` 确认并在行首支持 `resync_after_gap` 跨过图标贴图，同时 `GlyphPanel.lua` 单列宽度上限提至 96 字符以防长战斗日志被裁切。

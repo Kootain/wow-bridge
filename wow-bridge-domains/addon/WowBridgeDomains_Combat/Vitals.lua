@@ -109,7 +109,11 @@ function Vitals.Mount(app)
                 end
             end
         end
-        local targetName = targetExists and string.sub(Util.SafeStr(UnitName, "target"), 1, 48) or ""
+        local targetName = targetExists and string.sub(
+            Util.SafeUnitName and Util.SafeUnitName("target") or Util.SafeStr(UnitName, "target"),
+            1,
+            48
+        ) or ""
 
         return {
             flags,

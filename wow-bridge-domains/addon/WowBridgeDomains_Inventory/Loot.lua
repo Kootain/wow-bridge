@@ -31,9 +31,12 @@ function Loot.Mount(app)
         if event == "CHAT_MSG_LOOT" then
             local itemId = tonumber(text:match("|Hitem:(%d+):")) or 0
             local count = tonumber(text:match("|h|rx(%d+)")) or tonumber(text:match("x(%d+)")) or 1
-            local playerName = Util.SafeStr(UnitName, "player")
+            local playerName = Util.SafeUnitName and Util.SafeUnitName("player") or Util.SafeStr(UnitName, "player")
+            local shortPlayer = Util.SafeStr(UnitName, "player")
             local senderStr = tostring(Util.SafeVal(sender, ""))
-            local isSelf = (senderStr == "" or senderStr == playerName or senderStr:find("^" .. playerName .. "%-") ~= nil)
+            local isSelf = (senderStr == "" or senderStr == playerName or senderStr == shortPlayer
+                or senderStr:sub(1, #playerName + 1) == (playerName .. "-")
+                or senderStr:sub(1, #shortPlayer + 1) == (shortPlayer .. "-"))
             app:Emit("loot.item", {
                 item_id = itemId,
                 count = count,

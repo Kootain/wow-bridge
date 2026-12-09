@@ -8,7 +8,7 @@ Features:
   * Interactive mode: full mouse interaction (useful for dragging/scrolling).
 - Global hotkeys (work even while WoW is focused in Full Click-Through mode):
   * `Alt+F9` : cycle Click-Through mode (Smart -> Full -> Interactive)
-  * `Alt+1`..`Alt+5` : switch tabs (Core / Combat / World / Inventory / Auction)
+  * `Alt+1`..`Alt+6` : switch tabs (Core / Combat / World / Inventory / Auction / Raid)
 - Auction queries and transactions use daemon-managed Interactive uplink while WoW has focus.
 """
 
@@ -16,7 +16,12 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from datetime import datetime
+import json
 import math
+import os
+from pathlib import Path
+import re
 import signal
 import sys
 import time
@@ -26,7 +31,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, replace
 from enum import Enum
 from html import escape
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any
 from uuid import uuid4
 
@@ -261,16 +266,144 @@ class _AuctionResultModel(QAbstractTableModel):
         return super().headerData(section, orientation, role)
 
 
+_CLASS_COLORS: dict[str, str] = {
+    "WARRIOR": "#c69b6d",
+    "PALADIN": "#f48cba",
+    "HUNTER": "#aad372",
+    "ROGUE": "#fff468",
+    "PRIEST": "#ffffff",
+    "DEATHKNIGHT": "#c41e3a",
+    "SHAMAN": "#0070dd",
+    "MAGE": "#3fc7eb",
+    "WARLOCK": "#8788ee",
+    "MONK": "#00ff98",
+    "DRUID": "#ff7c0a",
+    "DEMONHUNTER": "#a330c9",
+    "EVOKER": "#33937f",
+}
+
+_RAID_ICON_LABELS: dict[int, str] = {
+    1: "★",   # Star
+    2: "●",   # Circle
+    3: "◆",   # Diamond
+    4: "▲",   # Triangle
+    5: "☾",   # Moon
+    6: "■",   # Square
+    7: "✖",   # Cross
+    8: "☠",   # Skull
+}
+
+_ROLE_LABELS: dict[str, tuple[str, str]] = {
+    "TANK": ("T", "#38bdf8"),
+    "HEALER": ("H", "#4ade80"),
+    "DAMAGER": ("D", "#f87171"),
+}
+
+_WILDCARD_BRACKET_RE = re.compile(r"\[([^\[\]]*\?[^\[\]]*)\]")
+
+
+def _fmt_wow_ms(wow_ms: int, start_ms: int | None) -> str:
+    if wow_ms <= 0:
+        return ""
+    if start_ms is not None and wow_ms >= start_ms:
+        return f"+{(wow_ms - start_ms) / 1000.0:.2f}s"
+    return f"{wow_ms}ms"
+
+
+def _default_log_dir() -> Path:
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "scripts" / "run_overlay.py").is_file():
+            return parent / "logs"
+    return Path.cwd() / "logs"
+
+
+class _OverlayRecorder:
+    """Thread-safe JSONL recorder for live Raid/Domain verification sessions."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = Lock()
+        self._closed = False
+        self._fp = None
+        self._last_state: dict[str, Any] = {}
+        self._last_boss_struct: Any = None
+        self._last_boss_ts: float = 0.0
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._fp = path.open("a", encoding="utf-8")
+            self.write({"type": "session_start", "log_path": str(path)})
+        except OSError:
+            self._fp = None
+            self._closed = True
+
+    def write(self, record: dict[str, Any]) -> None:
+        with self._lock:
+            if self._closed or self._fp is None:
+                return
+            payload = {"ts": datetime.now().isoformat(timespec="milliseconds"), **record}
+            try:
+                self._fp.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                self._fp.flush()
+            except OSError:
+                pass
+
+    def write_state_if_changed(self, key: str, snapshot: dict[str, Any]) -> None:
+        if self._last_state.get(key) == snapshot:
+            return
+        self._last_state[key] = snapshot
+        self.write({"type": "state", "key": key, "data": snapshot})
+
+    def write_boss_snapshot(self, struct_key: Any, snapshot: dict[str, Any], active: bool) -> None:
+        now = time.monotonic()
+        if struct_key != self._last_boss_struct:
+            self._last_boss_struct = struct_key
+            self._last_boss_ts = now
+            self._last_state["combat.boss"] = snapshot
+            self.write({"type": "state", "key": "combat.boss", "data": snapshot})
+        elif active and (now - self._last_boss_ts) >= 1.0 and self._last_state.get("combat.boss") != snapshot:
+            self._last_boss_ts = now
+            self._last_state["combat.boss"] = snapshot
+            self.write({"type": "state", "key": "combat.boss", "data": snapshot})
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._fp is not None:
+                try:
+                    self._fp.write(
+                        json.dumps(
+                            {"ts": datetime.now().isoformat(timespec="milliseconds"), "type": "session_end"},
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                    self._fp.flush()
+                    self._fp.close()
+                except OSError:
+                    pass
+                self._fp = None
+
+
 class DomainOverlayWindow(QWidget):
     """Frameless, always-on-top, smart click-through Domain Inspector Overlay."""
 
-    TABS = ("Core", "Combat", "World", "Inventory", "Auction")
+    TABS = ("Core", "Combat", "World", "Inventory", "Auction", "Raid")
     closed = Signal()
 
-    def __init__(self, client: WowDomainsClient, *, opacity: float = 0.88) -> None:
+    def __init__(
+        self,
+        client: WowDomainsClient,
+        *,
+        opacity: float = 0.88,
+        log_path: Path | None = None,
+    ) -> None:
         super().__init__(None)
         self._client = client
         self._opacity = max(0.35, min(1.0, opacity))
+        self._recorder: _OverlayRecorder | None = _OverlayRecorder(log_path) if log_path is not None else None
         self._click_mode = ClickMode.SMART
         self._dragging = False
         self._drag_offset = QPoint()
@@ -281,11 +414,16 @@ class DomainOverlayWindow(QWidget):
         self._world = client.world
         self._inv = client.inventory
         self._auction = client.auction
+        self._social = client.social
 
         # Rolling event logs (thread-safe deque appends from WowBridgeClient reader thread)
         self._cast_log: deque[_EventLogLine] = deque(maxlen=6)
         self._combat_log: deque[_EventLogLine] = deque(maxlen=5)
         self._battle_log: deque[_EventLogLine] = deque(maxlen=8)
+        self._raid_events: deque[_EventLogLine] = deque(maxlen=10)
+        self._raid_battle_log: deque[_EventLogLine] = deque(maxlen=14)
+        self._enc_start_wow_ms: int | None = None
+        self._ready_check_summary: str = ""
         self._inv_log: deque[_EventLogLine] = deque(maxlen=10)
         self._app_log: deque[_EventLogLine] = deque(maxlen=5)
         self._auction_book: BookDepth | None = None
@@ -301,7 +439,9 @@ class DomainOverlayWindow(QWidget):
         for event in (
             "core.app_changed",
             "combat.cast", "combat.state", "combat.encounter", "combat.player_dead",
+            "combat.boss_alert", "combat.countdown", "combat.boss_engage",
             "combat.log", "combat.meter_updated", "combat.meter_reset",
+            "social.group_changed", "social.raid_target_changed", "social.ready_check",
             "inventory.loot_item", "inventory.loot_money", "inventory.changed",
         ):
             client.on_event(event, self._record_domain_event)
@@ -361,15 +501,116 @@ class DomainOverlayWindow(QWidget):
                 )
             case "combat.encounter":
                 log = self._combat_log
-                text = f"Encounter {field('phase')}: {field('name')} #{field('encounter_id', '0')}"
+                phase = str(data.get("phase", ""))
+                wow_ms = int(data.get("wow_ms", 0) or 0)
+                if phase == "start" and wow_ms > 0:
+                    self._enc_start_wow_ms = wow_ms
+                elif phase == "end":
+                    self._enc_start_wow_ms = None
+                extra = ""
+                if phase == "end":
+                    ok_tag = "击杀" if data.get("success") else "团灭/重置"
+                    extra = f" · {ok_tag}"
+                gs = int(data.get("group_size", 0) or 0)
+                if gs > 0:
+                    extra += f" · {gs}人"
+                text = f"Encounter {field('phase')}: {field('name')} #{field('encounter_id', '0')}{extra}"
+                self._raid_events.appendleft(_EventLogLine(time.strftime("%H:%M:%S"), f"<span style='color:#38bdf8'>{text}</span>"))
             case "combat.player_dead":
                 log = self._combat_log
                 text = "复活" if data.get("alive") else "死亡"
+            case "combat.boss_alert":
+                log = self._raid_events
+                kind = field("kind")
+                sender = field("sender")
+                msg = field("text")
+                sender_tag = f"<b>{sender}</b>: " if sender else ""
+                text = f"<span style='color:#facc15'>[{kind}]</span> {sender_tag}{msg}"
+            case "combat.countdown":
+                log = self._raid_events
+                dur = int(data.get("duration_sec", 0) or 0)
+                tot = int(data.get("total_sec", 0) or 0)
+                if dur == 0 and tot == 0:
+                    text = f"<span style='color:#94a3b8'>倒计时已取消</span> (type={field('timer_type', '0')})"
+                else:
+                    text = f"<span style='color:#fb923c'>倒计时</span> {dur}/{tot}s (type={field('timer_type', '0')})"
+            case "combat.boss_engage":
+                log = self._raid_events
+                raw_units = data.get("active_units")
+                units_txt = escape(", ".join(str(u) for u in raw_units)) if isinstance(raw_units, list) and raw_units else "none"
+                text = f"<span style='color:#f472b6'>Boss 交战变更</span> active=[{units_txt}]"
+            case "social.group_changed":
+                log = self._raid_events
+                mode = "团队" if data.get("in_raid") else ("小队" if data.get("in_group") else "单人")
+                text = f"<span style='color:#34d399'>队伍变更</span> {mode} {field('size', '0')}人 rev={field('roster_rev', '0')} ({field('reason')})"
+            case "social.raid_target_changed":
+                log = self._raid_events
+                raw_targets = data.get("targets")
+                if isinstance(raw_targets, dict) and raw_targets:
+                    parts = [
+                        f"{_RAID_ICON_LABELS.get(int(v), str(v))}{escape(str(k))}"
+                        for k, v in list(raw_targets.items())[:6]
+                    ]
+                    text = f"<span style='color:#a78bfa'>团队标记</span> " + " ".join(parts)
+                else:
+                    text = "<span style='color:#a78bfa'>团队标记</span> 已清空"
+            case "social.ready_check":
+                log = self._raid_events
+                phase = str(data.get("phase", ""))
+                if phase == "start":
+                    dur = int(data.get("duration_sec", 0) or 0)
+                    init = field("initiator")
+                    text = f"<span style='color:#38bdf8'>就位确认开始</span> {init} ({dur}s)"
+                    self._ready_check_summary = f"进行中 ({init}, {dur}s)"
+                elif phase == "confirm":
+                    ok = data.get("ready")
+                    mark = "<span style='color:#4ade80'>✔</span>" if ok else "<span style='color:#f87171'>✘</span>"
+                    name = field("name") or field("unit")
+                    text = f"就位确认 {mark} {name}"
+                    self._ready_check_summary = f"最新: {'✔' if ok else '✘'} {name}"
+                else:
+                    text = "<span style='color:#94a3b8'>就位确认结束</span>"
+                    self._ready_check_summary = "已结束"
             case "combat.log":
                 log = self._battle_log
                 lost_val = int(data.get("lost", event.lost) or 0)
                 lost_tag = f" <span style='color:#f59e0b'>[lost={lost_val}]</span>" if lost_val > 0 else ""
-                text = f"#{field('seq', str(event.seq))} {field('text')}{lost_tag}"
+                raw_text = str(data.get("text", ""))
+                seq_str = field("seq", str(event.seq))
+                text = f"#{seq_str} {escape(raw_text)}{lost_tag}"
+                wow_ms = int(data.get("wow_ms", 0) or 0)
+                ms_str = _fmt_wow_ms(wow_ms, self._enc_start_wow_ms)
+                ms_tag = f"<span style='color:#38bdf8'>{ms_str}</span> " if ms_str else ""
+                restored_pairs = self._match_wildcard_restorations(raw_text)
+                restore_tag = (
+                    " <span style='color:#34d399'>["
+                    + ", ".join(f"{escape(tok)}→{escape(full)}" for tok, full in restored_pairs)
+                    + "]</span>"
+                    if restored_pairs
+                    else ""
+                )
+                self._raid_battle_log.appendleft(
+                    _EventLogLine(
+                        time.strftime("%H:%M:%S"),
+                        f"#{seq_str} {ms_tag}{escape(raw_text)}{lost_tag}{restore_tag}",
+                    )
+                )
+                if self._recorder is not None:
+                    rec: dict[str, Any] = {
+                        "type": "event",
+                        "event": event.event,
+                        "domain": event.domain,
+                        "capability": event.capability,
+                        "seq": event.seq,
+                        "lost": event.lost,
+                        "received_at_ns": event.received_at_ns,
+                        "data": data,
+                    }
+                    if restored_pairs:
+                        rec["restored"] = [{"pattern": tok, "name": full} for tok, full in restored_pairs]
+                    self._recorder.write(rec)
+                log.appendleft(_EventLogLine(time.strftime("%H:%M:%S"), text))
+                return
             case "combat.meter_updated":
                 log = self._combat_log
                 text = (
@@ -393,7 +634,39 @@ class DomainOverlayWindow(QWidget):
                 text = f"变更 source={field('source')} rev={field('revision', '0')}"
             case _:
                 return
+        if self._recorder is not None:
+            self._recorder.write({
+                "type": "event",
+                "event": event.event,
+                "domain": event.domain,
+                "capability": event.capability,
+                "seq": event.seq,
+                "lost": event.lost,
+                "received_at_ns": event.received_at_ns,
+                "data": data,
+            })
         log.appendleft(_EventLogLine(time.strftime("%H:%M:%S"), text))
+
+    def _match_wildcard_restorations(self, raw_text: str) -> list[tuple[str, str]]:
+        if "?" not in raw_text:
+            return []
+        try:
+            group_state = self._social.group.state
+        except Exception:
+            return []
+        if not group_state.members:
+            return []
+        hits: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for m in _WILDCARD_BRACKET_RE.finditer(raw_text):
+            token = m.group(1)
+            if token in seen:
+                continue
+            seen.add(token)
+            matched = group_state.match_wildcard_name(token)
+            if len(matched) == 1:
+                hits.append((token, matched[0].name))
+        return hits
 
     def _update_auction_book(self, book: BookDepth) -> None:
         self._auction_book = book
@@ -593,9 +866,10 @@ class DomainOverlayWindow(QWidget):
         self._build_world_page()
         self._build_inventory_page()
         self._build_auction_page()
+        self._build_raid_page()
 
         # Footer hint
-        self._lbl_footer = QLabel("数据区鼠标穿透 | 顶部栏可切 Tab/拖拽 | Alt+F9 切穿透 | Alt+1~5 切域")
+        self._lbl_footer = QLabel("数据区鼠标穿透 | 顶部栏可切 Tab/拖拽 | Alt+F9 切穿透 | Alt+1~6 切域")
         self._lbl_footer.setObjectName("metaLabel")
         self._lbl_footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root_layout.addWidget(self._lbl_footer)
@@ -822,6 +1096,48 @@ class DomainOverlayWindow(QWidget):
         self._update_auction_form_sizes(0)
         self._auction_actions_tabs.currentChanged.connect(self._switch_auction_actions)
 
+    def _build_raid_page(self) -> None:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea, QWidget#raidPage { background: transparent; }")
+
+        page = QWidget()
+        page.setObjectName("raidPage")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(8, 2, 8, 2)
+        lay.setSpacing(6)
+
+        c1, l1 = _make_section_card("身份 · 副本 · 过滤器体检 (Forever 全名 + combat.log)")
+        self._raid_health_lbl = _make_rich_label("<span style='color:#64748b'>等待数据...</span>")
+        l1.addWidget(self._raid_health_lbl)
+        lay.addWidget(c1)
+
+        c2, l2 = _make_section_card("Boss 实时感知 (combat.boss · boss1~5)")
+        self._raid_boss_lbl = _make_rich_label("<span style='color:#64748b'>等待数据...</span>")
+        l2.addWidget(self._raid_boss_lbl)
+        lay.addWidget(c2)
+
+        c3, l3 = _make_section_card("团队花名册 (social.group · 只读)")
+        self._raid_group_lbl = _make_rich_label("<span style='color:#64748b'>等待数据...</span>")
+        l3.addWidget(self._raid_group_lbl)
+        lay.addWidget(c3)
+
+        c4, l4 = _make_section_card("Boss 事件 · 喊话 · 倒计时 (combat.events + social.*)")
+        self._raid_events_lbl = _make_rich_label("<span style='color:#64748b'>暂无团本/副本事件</span>")
+        l4.addWidget(self._raid_events_lbl)
+        lay.addWidget(c4)
+
+        c5, l5 = _make_section_card("战斗日志流 (combat.log · wow_ms + ? 生僻字还原)")
+        self._raid_clog_lbl = _make_rich_label("<span style='color:#64748b'>暂无战斗日志</span>")
+        l5.addWidget(self._raid_clog_lbl)
+        lay.addWidget(c5)
+
+        lay.addStretch(1)
+        scroll.setWidget(page)
+        self._stack.addWidget(scroll)
+
     # ------------------------------------------------------------------ Auction Operations
 
     @staticmethod
@@ -1017,6 +1333,8 @@ class DomainOverlayWindow(QWidget):
         self._hit_timer.stop()
         self._auction_request = None
         self._auction_closed = True
+        if self._recorder is not None:
+            self._recorder.close()
         super().closeEvent(event)
         if event.isAccepted():
             self.closed.emit()
@@ -1037,9 +1355,9 @@ class DomainOverlayWindow(QWidget):
                 if not self._auction_stream_hooked:
                     self._auction.read.on_book_depth(self._update_auction_book)
                     self._auction_stream_hooked = True
-                self._lbl_footer.setText("Alt+F9 切换穿透 · Alt+1~5 切页")
+                self._lbl_footer.setText("Alt+F9 切换穿透 · Alt+1~6 切页")
             else:
-                self._lbl_footer.setText("数据区鼠标穿透 | 顶部栏可切 Tab/拖拽 | Alt+F9 切穿透 | Alt+1~5 切域")
+                self._lbl_footer.setText("数据区鼠标穿透 | 顶部栏可切 Tab/拖拽 | Alt+F9 切穿透 | Alt+1~6 切域")
             self._sync_window_flags()
 
     def _cycle_click_mode(self) -> None:
@@ -1134,6 +1452,9 @@ class DomainOverlayWindow(QWidget):
             f"Glyph {'ON' if st.metrics.glyph_available else 'OFF'}"
         )
 
+        if self._recorder is not None:
+            self._record_raid_state_snapshots()
+
         idx = self._stack.currentIndex()
         if idx == 0:
             self._refresh_core()
@@ -1145,6 +1466,161 @@ class DomainOverlayWindow(QWidget):
             self._refresh_inventory()
         elif idx == 4:
             self._refresh_auction()
+        elif idx == 5:
+            self._refresh_raid()
+
+    def _record_raid_state_snapshots(self) -> None:
+        rec = self._recorder
+        if rec is None:
+            return
+        hub = self._core.registry.hub
+        if hub is not None:
+            rec.write_state_if_changed("core.hub", {
+                "character": hub.character,
+                "realm": hub.realm,
+                "combat": hub.combat,
+                "loaded_domains": list(hub.loaded_domains),
+                "active_caps": list(hub.active_caps),
+            })
+        try:
+            z = self._world.zone.state
+            if z is not None:
+                rec.write_state_if_changed("world.zone", {
+                    "zone": z.zone,
+                    "subzone": z.subzone,
+                    "map_id": z.map_id,
+                    "instance_name": z.instance_name,
+                    "instance_type": z.instance_type,
+                    "difficulty_id": z.difficulty_id,
+                    "in_instance": z.in_instance,
+                })
+        except (DomainNotLoadedError, CapabilityNotActiveError):
+            pass
+        try:
+            cl = self._combat.log.state
+            rec.write_state_if_changed("combat.log_meta", {
+                "enabled": cl.enabled,
+                "restricted": cl.restricted,
+                "filter_index": cl.filter_index,
+                "filter_name": cl.filter_name,
+                "enabled_events_count": cl.enabled_events_count,
+                "unit_icons": cl.unit_icons,
+                "timestamp": cl.timestamp,
+                "full_text": cl.full_text,
+                "unit_braces": cl.unit_braces,
+                "spell_braces": cl.spell_braces,
+                "item_braces": cl.item_braces,
+                "dropped_in_addon": cl.dropped_in_addon,
+                "available": cl.available,
+                "complete": cl.complete,
+            })
+        except (DomainNotLoadedError, CapabilityNotActiveError):
+            pass
+        try:
+            g = self._social.group.state
+            rec.write_state_if_changed("social.group", {
+                "in_group": g.in_group,
+                "in_raid": g.in_raid,
+                "size": g.size,
+                "is_leader": g.is_leader,
+                "is_assistant": g.is_assistant,
+                "roster_rev": g.roster_rev,
+                "roster_synced": g.roster_synced,
+                "raid_targets": dict(g.raid_targets),
+                "marked_units": [
+                    {
+                        "icon": mu.icon,
+                        "unit": mu.unit,
+                        "name": mu.name,
+                        "hostile": mu.hostile,
+                        "dead": mu.dead,
+                        "hp": mu.hp,
+                        "hp_max": mu.hp_max,
+                    }
+                    for mu in g.marked_units
+                ],
+                "members": [
+                    {
+                        "unit": m.unit,
+                        "name": m.name,
+                        "short_name": m.short_name,
+                        "subgroup": m.subgroup,
+                        "class_file": m.class_file,
+                        "role": m.role,
+                        "raid_role": m.raid_role,
+                        "rank": m.rank,
+                        "online": m.online,
+                        "dead": m.dead,
+                        "raid_target_icon": m.raid_target_icon,
+                    }
+                    for m in g.members
+                ],
+            })
+        except (DomainNotLoadedError, CapabilityNotActiveError):
+            pass
+        try:
+            bs = self._combat.boss.state
+            struct_key = (
+                bs.available,
+                bs.complete,
+                tuple(
+                    (
+                        b.unit,
+                        b.name,
+                        b.target_name,
+                        b.raid_target_icon,
+                        b.dead,
+                        (b.casting.kind, b.casting.spell_name, b.casting.not_interruptible) if b.casting else None,
+                        tuple((e.name, e.stacks) for e in b.buffs.entries),
+                        tuple((e.name, e.stacks) for e in b.debuffs.entries),
+                    )
+                    for b in bs.bosses
+                ),
+            )
+            snapshot = {
+                "available": bs.available,
+                "complete": bs.complete,
+                "wow_ms": bs.wow_ms,
+                "bosses": [
+                    {
+                        "unit": b.unit,
+                        "name": b.name,
+                        "target_name": b.target_name,
+                        "raid_target_icon": b.raid_target_icon,
+                        "dead": b.dead,
+                        "hp": b.hp,
+                        "hp_max": b.hp_max,
+                        "power": b.power,
+                        "power_max": b.power_max,
+                        "power_type": b.power_type,
+                        "alt_power": b.alt_power,
+                        "alt_power_max": b.alt_power_max,
+                        "casting": (
+                            {
+                                "kind": b.casting.kind,
+                                "spell_name": b.casting.spell_name,
+                                "remaining_sec": b.casting.remaining_sec,
+                                "remaining_text": b.casting.remaining_text,
+                                "not_interruptible": b.casting.not_interruptible,
+                            }
+                            if b.casting is not None
+                            else None
+                        ),
+                        "buffs": [
+                            {"name": e.name, "stacks": e.stacks, "remaining_text": e.remaining_text}
+                            for e in b.buffs.entries
+                        ],
+                        "debuffs": [
+                            {"name": e.name, "stacks": e.stacks, "remaining_text": e.remaining_text}
+                            for e in b.debuffs.entries
+                        ],
+                    }
+                    for b in bs.bosses
+                ],
+            }
+            rec.write_boss_snapshot(struct_key, snapshot, bool(bs.bosses))
+        except (DomainNotLoadedError, CapabilityNotActiveError):
+            pass
 
     def _refresh_core(self) -> None:
         registry = self._core.registry
@@ -1336,12 +1812,16 @@ class DomainOverlayWindow(QWidget):
         # 6. Combat log (combat.log)
         try:
             cl = self._combat.log.state
-            icon_warn = " <span style='color:#f59e0b'>[建议关图标]</span>" if cl.unit_icons else ""
+            braces_txt = (
+                f"{'U' if cl.unit_braces else '-'}"
+                f"{'S' if cl.spell_braces else '-'}"
+                f"{'I' if cl.item_braces else '-'}"
+            )
             self._combat_log_meta_lbl.setText(
                 f"过滤器: <b>{escape(cl.filter_name or '-')}</b> (#{cl.filter_index}) · "
-                f"{_pill('开启', cl.enabled, '#16a34a')} · "
+                f"{_pill('开启', cl.enabled, '#16a34a')} · 括号={braces_txt} · "
                 f"事件={cl.enabled_events_count} · seq={cl.last_seq} · "
-                f"glyph={cl.available}/{cl.complete}{icon_warn}"
+                f"glyph={cl.available}/{cl.complete}"
             )
             if self._battle_log:
                 self._combat_log_feed_lbl.setText(
@@ -1469,12 +1949,250 @@ class DomainOverlayWindow(QWidget):
         self._auction_show_book.setVisible(has_book and self._auction_actions_tabs.currentWidget() is self._auction_form)
         self._auction_show_book.setEnabled(self._auction_request is None and self._auction_future is None)
 
+    def _refresh_raid(self) -> None:
+        # 1. Identity + Instance + Combat Log filter health check
+        health_lines: list[str] = []
+        hub = self._core.registry.hub
+        if hub is not None:
+            combat_pill = _pill("战斗中", hub.combat, "#ef4444") if hub.combat else _pill("脱战", True, "#334155")
+            social_ok = "social" in hub.loaded_domains
+            char_html = f"<b>{escape(hub.character or '-')}</b>"
+            if hub.realm:
+                char_html += f" <span style='color:#94a3b8'>- {escape(hub.realm)}</span>"
+            health_lines.append(f"角色: {char_html} {combat_pill} {_pill('Social插件', social_ok, '#0284c7')}")
+        else:
+            health_lines.append("<span style='color:#facc15'>等待 domain.core hub 快照...</span>")
+
+        try:
+            z = self._world.zone.state
+            if z is not None:
+                inst = escape(z.instance_name or z.zone or "-")
+                health_lines.append(
+                    f"副本/区域: <b>{inst}</b> · 类型={escape(z.instance_type)} · 难度={z.difficulty_id}"
+                )
+        except (DomainNotLoadedError, CapabilityNotActiveError):
+            pass
+
+        try:
+            cl = self._combat.log.state
+            all_braces = cl.unit_braces and cl.spell_braces and cl.item_braces
+            braces_str = (
+                f"{'U' if cl.unit_braces else '·'}"
+                f"{'S' if cl.spell_braces else '·'}"
+                f"{'I' if cl.item_braces else '·'}"
+            )
+            warns: list[str] = []
+            if cl.timestamp:
+                warns.append("建议关时间戳")
+            if cl.full_text:
+                warns.append("建议关完整文本")
+            if cl.dropped_in_addon > 0:
+                warns.append(f"addon丢行={cl.dropped_in_addon}")
+            warn_html = (
+                " <span style='color:#f59e0b'>[" + " · ".join(warns) + "]</span>"
+                if warns
+                else ""
+            )
+            health_lines.append(
+                f"日志: <b>{escape(cl.filter_name or '-')}</b> (#{cl.filter_index}) "
+                f"{_pill('括号 ' + braces_str, all_braces, '#16a34a')} · "
+                f"事件={cl.enabled_events_count} · seq={cl.last_seq} · "
+                f"glyph={'OK' if (cl.available and cl.complete) else f'{cl.available}/{cl.complete}'}"
+                f"{warn_html}"
+            )
+        except (DomainNotLoadedError, CapabilityNotActiveError) as e:
+            health_lines.append(f"<span style='color:#f59e0b'>combat.log 未激活 ({type(e).__name__})</span>")
+        if self._recorder is not None:
+            health_lines.append(
+                f"<span style='color:#64748b'>本地存档: {escape(self._recorder.path.name)}</span>"
+            )
+        self._raid_health_lbl.setText("<br/>".join(health_lines))
+
+        # 2. Bosses (combat.boss)
+        try:
+            bs = self._combat.boss.state
+            if not bs.bosses:
+                status_tag = f"avail={bs.available} complete={bs.complete}"
+                self._raid_boss_lbl.setText(
+                    f"<span style='color:#94a3b8'>当前无活跃 boss1~5 单位 ({status_tag})</span><br/>"
+                    "<span style='color:#64748b'>进入 5人/10人/团本 Boss 战后自动展示血量、一仇、读条与光环</span>"
+                )
+            else:
+                boss_blocks: list[str] = []
+                for b in bs.bosses:
+                    hp_pct = f"{b.hp_pct:.1f}%" if b.hp_pct is not None else "?"
+                    hp_str = (
+                        f"{b.hp:,}/{b.hp_max:,} ({hp_pct})"
+                        if b.hp is not None and b.hp_max
+                        else (str(b.hp) if b.hp is not None else "?")
+                    )
+                    pw_str = ""
+                    if b.power is not None and b.power_max and b.power_max > 0:
+                        pw_pct = f"{b.power_pct:.0f}%" if b.power_pct is not None else "?"
+                        pw_str = f" · 能量 {b.power:,}/{b.power_max:,} ({pw_pct})"
+                    if b.alt_power is not None and b.alt_power_max:
+                        pw_str += f" · Alt {b.alt_power}/{b.alt_power_max}"
+                    dead_pill = " " + _pill("已击杀", True, "#64748b") if b.dead else ""
+                    b_icon = (
+                        f"<span style='color:#facc15'>{_RAID_ICON_LABELS.get(b.raid_target_icon, '')}</span>"
+                        if b.raid_target_icon
+                        else ""
+                    )
+                    tgt_str = f" · 一仇: <span style='color:#facc15'>{escape(b.target_name)}</span>" if b.target_name else ""
+                    lines = [
+                        f"<b style='color:#f87171'>[{escape(b.unit)}] {b_icon}{escape(b.name or '?')}</b>{dead_pill}{tgt_str}",
+                        f"HP: <span style='color:#4ade80'>{hp_str}</span>{pw_str}",
+                    ]
+                    if b.casting is not None:
+                        c = b.casting
+                        kind = "CHANNEL" if c.kind == "channel" else "CAST"
+                        rem = c.remaining_text or (f"{c.remaining_sec:.1f}s" if c.remaining_sec is not None else "")
+                        ni = " <span style='color:#ef4444'>[不可打断]</span>" if c.not_interruptible else ""
+                        lines.append(
+                            f"<span style='color:#fb923c'>▶ {kind}</span> "
+                            f"<b>{escape(c.spell_name or '?')}</b>"
+                            + (f" ({escape(rem)})" if rem else "")
+                            + ni
+                        )
+                    if b.buffs.entries:
+                        b_items = ", ".join(
+                            f"{escape(e.name)}"
+                            + (f"x{e.stacks}" if e.stacks and e.stacks > 1 else "")
+                            + (f"({escape(e.remaining_text)})" if e.remaining_text else "")
+                            for e in b.buffs.entries[:6]
+                        )
+                        lines.append(f"<span style='color:#38bdf8'>Buff({len(b.buffs.entries)})</span>: {b_items}")
+                    if b.debuffs.entries:
+                        d_items = ", ".join(
+                            f"{escape(e.name)}"
+                            + (f"x{e.stacks}" if e.stacks and e.stacks > 1 else "")
+                            + (f"({escape(e.remaining_text)})" if e.remaining_text else "")
+                            for e in b.debuffs.entries[:6]
+                        )
+                        lines.append(f"<span style='color:#fb923c'>Debuff({len(b.debuffs.entries)})</span>: {d_items}")
+                    boss_blocks.append("<br/>".join(lines))
+                meta = f"<span style='color:#64748b'>活跃={len(bs.bosses)} · complete={bs.complete}</span>"
+                self._raid_boss_lbl.setText(meta + "<br/>" + "<br/>".join(boss_blocks))
+        except (DomainNotLoadedError, CapabilityNotActiveError) as e:
+            self._raid_boss_lbl.setText(
+                f"<span style='color:#f59e0b'>combat.boss 未激活 ({type(e).__name__})</span><br/>"
+                "<span style='color:#64748b'>在 WoW 输入 /wd start demo.raid 或 /wd cap on combat.boss</span>"
+            )
+
+        # 3. Group roster (social.group)
+        try:
+            g = self._social.group.state
+            mode_txt = "团队" if g.in_raid else ("小队" if g.in_group else "单人")
+            lead_txt = ""
+            if g.is_leader:
+                lead_txt = " " + _pill("团长", True, "#eab308")
+            elif g.is_assistant:
+                lead_txt = " " + _pill("助理", True, "#0ea5e9")
+            rc_txt = f" · 就位: {self._ready_check_summary}" if self._ready_check_summary else ""
+            extra_rt = [
+                f"{_RAID_ICON_LABELS.get(int(v), str(v))}{escape(k)}"
+                for k, v in g.raid_targets.items()
+                if k in ("target", "focus") or (not g.members and k == "player")
+            ]
+            rt_txt = (
+                " · 标记: <span style='color:#facc15'>" + " ".join(extra_rt) + "</span>"
+                if extra_rt
+                else ""
+            )
+            header = (
+                f"{_pill(mode_txt, g.in_group or g.in_raid, '#0284c7')} "
+                f"<b>{g.size}人</b> · rev={g.roster_rev} · "
+                f"{_pill('已同步', g.roster_synced, '#16a34a')}{lead_txt}{rt_txt}{rc_txt}"
+            )
+            if not g.members:
+                body = "<span style='color:#64748b'>暂无队伍成员（组队后自动同步，或 /wd cap on social.group）</span>"
+            else:
+                sorted_members = sorted(g.members, key=lambda m: (m.subgroup, m.unit))
+                entries: list[str] = []
+                for m in sorted_members[:25]:
+                    color = _CLASS_COLORS.get(m.class_file.upper(), "#e2e8f0")
+                    role_info = _ROLE_LABELS.get(m.role.upper())
+                    role_html = (
+                        f"<span style='color:{role_info[1]}; font-weight:bold'>[{role_info[0]}]</span>"
+                        if role_info
+                        else ""
+                    )
+                    icon_html = (
+                        f"<span style='color:#facc15'>{_RAID_ICON_LABELS.get(m.raid_target_icon, '')}</span>"
+                        if m.raid_target_icon
+                        else ""
+                    )
+                    flags = ""
+                    if not m.online:
+                        flags += "<span style='color:#64748b'>[离线]</span>"
+                    elif m.dead:
+                        flags += "<span style='color:#ef4444'>[死]</span>"
+                    name_html = f"<span style='color:{color}'>{escape(m.name)}</span>"
+                    entries.append(f"<span style='color:#64748b'>G{m.subgroup}</span>{role_html}{icon_html}{name_html}{flags}")
+                if len(sorted_members) > 10:
+                    # Pack two members per line for 10+ / 40-man raids
+                    rows = [
+                        " &nbsp;|&nbsp; ".join(entries[i : i + 2])
+                        for i in range(0, len(entries), 2)
+                    ]
+                    if len(sorted_members) > 25:
+                        rows.append(f"<span style='color:#64748b'>… 其余 {len(sorted_members) - 25} 人省略</span>")
+                    body = "<br/>".join(rows)
+                else:
+                    body = "<br/>".join(entries)
+            marked_line = ""
+            member_units = {m.unit for m in g.members}
+            non_member_marked = [mu for mu in g.marked_units if mu.unit not in member_units]
+            if non_member_marked:
+                parts: list[str] = []
+                for mu in non_member_marked:
+                    sym = _RAID_ICON_LABELS.get(mu.icon, f"#{mu.icon}")
+                    color = "#f87171" if mu.hostile else "#38bdf8"
+                    pct_txt = f"({mu.hp_pct:.0f}%)" if mu.hp_pct is not None else ""
+                    dead_txt = "[死]" if mu.dead else ""
+                    label = escape(mu.name or mu.unit)
+                    parts.append(f"<span style='color:#facc15'>{sym}</span><span style='color:{color}'>{label}{pct_txt}{dead_txt}</span>")
+                marked_line = "<br/><span style='color:#94a3b8'>场上标记:</span> " + " · ".join(parts)
+            self._raid_group_lbl.setText(f"{header}{marked_line}<br/>{body}")
+        except (DomainNotLoadedError, CapabilityNotActiveError) as e:
+            self._raid_group_lbl.setText(
+                f"<span style='color:#f59e0b'>social.group 未激活 ({type(e).__name__})</span><br/>"
+                "<span style='color:#64748b'>启用 WowBridgeDomains_Social 插件并运行 /wd start demo.raid</span>"
+            )
+
+        # 4. Raid events
+        if self._raid_events:
+            self._raid_events_lbl.setText(
+                "<br/>".join(f"<span style='color:#64748b'>[{x.ts}]</span> {x.text}" for x in self._raid_events)
+            )
+
+        # 5. Combat log feed (with wow_ms & ? restoration)
+        if self._raid_battle_log:
+            self._raid_clog_lbl.setText(
+                "<br/>".join(f"<span style='color:#64748b'>[{x.ts}]</span> {x.text}" for x in self._raid_battle_log)
+            )
+
 
 def main(argv: list[str] | None = None) -> int:
+    tab_choices = [t.lower() for t in DomainOverlayWindow.TABS]
     parser = argparse.ArgumentParser(description="Live click-through Overlay for wow-bridge-domains")
     parser.add_argument("--opacity", type=float, default=0.88, help="Window opacity 0.35..1.0 (default 0.88)")
-    parser.add_argument("--tab", type=str, default="combat", choices=["core", "combat", "world", "inventory", "auction"])
+    parser.add_argument("--tab", type=str, default="combat", choices=tab_choices)
+    parser.add_argument("--log-dir", type=str, default="", help="Directory for auto-saved JSONL session logs")
+    parser.add_argument("--no-log", action="store_true", help="Disable automatic local JSONL logging")
     args = parser.parse_args(argv)
+
+    log_path: Path | None = None
+    if not args.no_log:
+        if args.log_dir:
+            log_dir = Path(args.log_dir)
+            log_path = log_dir / f"overlay_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jsonl"
+        elif os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            log_dir = _default_log_dir()
+            log_path = log_dir / f"overlay_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jsonl"
+    if log_path is not None:
+        sys.stderr.write(f"[overlay] recording session log -> {log_path}\n")
+        sys.stderr.flush()
 
     with WowDomainsClient(
         client_name="domain-inspector", domains=["*"], low_level=False,
@@ -1482,8 +2200,8 @@ def main(argv: list[str] | None = None) -> int:
     ) as client:
         app = QApplication.instance() or QApplication(sys.argv)
         app.setFont(QFont("Microsoft YaHei UI", 9))
-        win = DomainOverlayWindow(client, opacity=args.opacity)
-        win._switch_tab(["core", "combat", "world", "inventory", "auction"].index(args.tab))
+        win = DomainOverlayWindow(client, opacity=args.opacity, log_path=log_path)
+        win._switch_tab(tab_choices.index(args.tab))
         # Qt tool windows may close without causing the application to quit.
         win.closed.connect(app.quit)
 

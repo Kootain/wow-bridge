@@ -1,14 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use wb_proto::minipack::MpValue;
 use wb_types::ipc::GlyphModuleState;
 use wd_types::{
-    AuraEntry, AuraGroupSnapshot, AurasState, CastEvent, CastingState, CombatLogEntryEvent,
-    CombatLogState, CombatStateEvent, CooldownEntry, CooldownsState, EncounterEvent,
+    AuraEntry, AuraGroupSnapshot, AurasState, BossAlertEvent, BossCastInfo, BossEngageEvent,
+    BossUnitState, BossesState, CastEvent, CastingState, CombatLogEntryEvent, CombatLogState,
+    CombatStateEvent, CooldownEntry, CooldownsState, CountdownEvent, EncounterEvent,
     MeterResetEvent, MeterState, MeterUpdatedEvent, PlayerDeadEvent, UnitVitals, VitalsState,
 };
 
-use super::{map_get_any, mp_to_bool, mp_to_i64, mp_to_string, parse_duration_text, parse_int_or_none};
+use super::{
+    as_str_list, map_get_any, mp_to_bool, mp_to_i64, mp_to_string, parse_duration_text,
+    parse_int_or_none,
+};
 
 /// Decoded `State("domain.combat", "vitals_meta")`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -529,6 +533,7 @@ pub fn decode_cast_event(v: &MpValue, seq: u16, lost: u16, received_at_ns: u64) 
 pub fn decode_combat_state_event(v: &MpValue, seq: u16, lost: u16) -> CombatStateEvent {
     CombatStateEvent {
         entered: v.map_get("entered").and_then(mp_to_bool).unwrap_or(false),
+        wow_ms: v.map_get("wow_ms").and_then(mp_to_i64).unwrap_or(0),
         seq,
         lost,
     }
@@ -544,7 +549,13 @@ pub fn decode_encounter_event(v: &MpValue, seq: u16, lost: u16) -> EncounterEven
         encounter_id: v.map_get("encounter_id").and_then(mp_to_i64).unwrap_or(0),
         name: v.map_get("name").and_then(mp_to_string).unwrap_or_default(),
         difficulty_id: v.map_get("difficulty_id").and_then(mp_to_i64).unwrap_or(0),
+        group_size: v
+            .map_get("group_size")
+            .and_then(mp_to_i64)
+            .unwrap_or(0)
+            .max(0) as i32,
         success,
+        wow_ms: v.map_get("wow_ms").and_then(mp_to_i64).unwrap_or(0),
         seq,
         lost,
     }
@@ -553,8 +564,299 @@ pub fn decode_encounter_event(v: &MpValue, seq: u16, lost: u16) -> EncounterEven
 pub fn decode_player_dead_event(v: &MpValue, seq: u16, lost: u16) -> PlayerDeadEvent {
     PlayerDeadEvent {
         alive: v.map_get("alive").and_then(mp_to_bool).unwrap_or(true),
+        wow_ms: v.map_get("wow_ms").and_then(mp_to_i64).unwrap_or(0),
         seq,
         lost,
+    }
+}
+
+pub fn decode_boss_alert_event(v: &MpValue, seq: u16, lost: u16) -> BossAlertEvent {
+    BossAlertEvent {
+        kind: v.map_get("kind").and_then(mp_to_string).unwrap_or_default(),
+        sender: v.map_get("sender").and_then(mp_to_string).unwrap_or_default(),
+        text: v.map_get("text").and_then(mp_to_string).unwrap_or_default(),
+        wow_ms: v.map_get("wow_ms").and_then(mp_to_i64).unwrap_or(0),
+        seq,
+        lost,
+    }
+}
+
+pub fn decode_countdown_event(v: &MpValue, seq: u16, lost: u16) -> CountdownEvent {
+    CountdownEvent {
+        timer_type: v.map_get("timer_type").and_then(mp_to_i64).unwrap_or(0) as i32,
+        duration_sec: v.map_get("duration_sec").and_then(mp_to_i64).unwrap_or(0) as i32,
+        total_sec: v.map_get("total_sec").and_then(mp_to_i64).unwrap_or(0) as i32,
+        wow_ms: v.map_get("wow_ms").and_then(mp_to_i64).unwrap_or(0),
+        seq,
+        lost,
+    }
+}
+
+pub fn decode_boss_engage_event(v: &MpValue, seq: u16, lost: u16) -> BossEngageEvent {
+    let active_units = v
+        .map_get("active_units")
+        .and_then(as_str_list)
+        .unwrap_or_default();
+    BossEngageEvent {
+        active_units,
+        wow_ms: v.map_get("wow_ms").and_then(mp_to_i64).unwrap_or(0),
+        seq,
+        lost,
+    }
+}
+
+/// Decoded `State("domain.combat", "boss_meta")`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BossMeta {
+    pub exists_mask: u32,
+    pub dead_mask: u32,
+    pub cast_kind_mask: u32,
+    pub ni_known_mask: u32,
+    pub ni_val_mask: u32,
+    pub power_types: [i32; 5],
+    pub alt_powers: [Option<i64>; 5],
+    pub alt_power_maxes: [Option<i64>; 5],
+    pub wow_ms: i64,
+}
+
+impl Default for BossMeta {
+    fn default() -> Self {
+        Self {
+            exists_mask: 0,
+            dead_mask: 0,
+            cast_kind_mask: 0,
+            ni_known_mask: 0,
+            ni_val_mask: 0,
+            power_types: [0; 5],
+            alt_powers: [None; 5],
+            alt_power_maxes: [None; 5],
+            wow_ms: 0,
+        }
+    }
+}
+
+fn decode_5_i32(v: Option<&MpValue>, default_val: i32) -> [i32; 5] {
+    let mut out = [default_val; 5];
+    if let Some(MpValue::Array(arr)) = v {
+        for (i, slot) in out.iter_mut().enumerate() {
+            if let Some(n) = arr.get(i).and_then(mp_to_i64) {
+                *slot = n as i32;
+            }
+        }
+    }
+    out
+}
+
+fn decode_5_opt_nonneg(v: Option<&MpValue>, positive_only: bool) -> [Option<i64>; 5] {
+    let mut out = [None; 5];
+    if let Some(MpValue::Array(arr)) = v {
+        for (i, slot) in out.iter_mut().enumerate() {
+            if let Some(n) = arr.get(i).and_then(mp_to_i64) {
+                let valid = if positive_only { n > 0 } else { n >= 0 };
+                if valid {
+                    *slot = Some(n);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decode `State("domain.combat", "boss_meta")` (9-element Plan A positional array).
+pub fn decode_boss_meta(v: &MpValue) -> Option<BossMeta> {
+    let MpValue::Array(arr) = v else {
+        return None;
+    };
+    Some(BossMeta {
+        exists_mask: arr.first().and_then(mp_to_i64).unwrap_or(0) as u32,
+        dead_mask: arr.get(1).and_then(mp_to_i64).unwrap_or(0) as u32,
+        cast_kind_mask: arr.get(2).and_then(mp_to_i64).unwrap_or(0) as u32,
+        ni_known_mask: arr.get(3).and_then(mp_to_i64).unwrap_or(0) as u32,
+        ni_val_mask: arr.get(4).and_then(mp_to_i64).unwrap_or(0) as u32,
+        power_types: decode_5_i32(arr.get(5), 0),
+        alt_powers: decode_5_opt_nonneg(arr.get(6), false),
+        alt_power_maxes: decode_5_opt_nonneg(arr.get(7), true),
+        wow_ms: arr.get(8).and_then(mp_to_i64).unwrap_or(0),
+    })
+}
+
+/// Merge `boss_meta`, `dom_boss`, `dom_bcast`, and `dom_b1b/d..dom_b5b/d` into [`BossesState`].
+pub fn decode_bosses(
+    meta: Option<&BossMeta>,
+    glyph_available: bool,
+    glyph_modules: &BTreeMap<String, GlyphModuleState>,
+) -> BossesState {
+    let mod_boss = if glyph_available {
+        glyph_modules.get("dom_boss")
+    } else {
+        None
+    };
+    let mod_bcast = if glyph_available {
+        glyph_modules.get("dom_bcast")
+    } else {
+        None
+    };
+
+    let mut boss_rows: HashMap<
+        u8,
+        (
+            String,
+            String,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            i32,
+        ),
+    > = HashMap::new();
+    if let Some(m) = mod_boss {
+        for row in &m.rows {
+            if row.len() < 7 {
+                continue;
+            }
+            let Some(tag) = row[0].as_deref().map(str::trim) else {
+                continue;
+            };
+            let Some(idx) = tag.strip_prefix('b').and_then(|s| s.parse::<u8>().ok()) else {
+                continue;
+            };
+            if !(1..=5).contains(&idx) {
+                continue;
+            }
+            let name = row[1].as_deref().unwrap_or("").trim().to_string();
+            let target_name = row[2].as_deref().unwrap_or("").trim().to_string();
+            let icon = row
+                .get(7)
+                .and_then(|c| c.as_deref())
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .filter(|v| (1..=8).contains(v))
+                .unwrap_or(0);
+            boss_rows.insert(
+                idx,
+                (
+                    name,
+                    target_name,
+                    parse_int_or_none(row[3].as_deref()),
+                    parse_int_or_none(row[4].as_deref()),
+                    parse_int_or_none(row[5].as_deref()),
+                    parse_int_or_none(row[6].as_deref()),
+                    icon,
+                ),
+            );
+        }
+    }
+
+    let mut cast_rows: HashMap<u8, (String, String)> = HashMap::new();
+    if let Some(m) = mod_bcast {
+        for row in &m.rows {
+            if row.len() < 3 {
+                continue;
+            }
+            let Some(tag) = row[0].as_deref().map(str::trim) else {
+                continue;
+            };
+            let Some(idx) = tag.strip_prefix('b').and_then(|s| s.parse::<u8>().ok()) else {
+                continue;
+            };
+            if !(1..=5).contains(&idx) {
+                continue;
+            }
+            let spell_name = row[1].as_deref().unwrap_or("").trim().to_string();
+            let rem_text = row[2].as_deref().unwrap_or("").trim().to_string();
+            if !spell_name.is_empty() {
+                cast_rows.insert(idx, (spell_name, rem_text));
+            }
+        }
+    }
+
+    let mut bosses = Vec::new();
+    let mut all_complete = mod_boss.is_some_and(|m| m.complete)
+        && mod_bcast.map_or(true, |m| m.complete);
+
+    for idx in 1..=5u8 {
+        let bit = 1u32 << (idx - 1);
+        let exists_meta = meta.is_some_and(|m| (m.exists_mask & bit) != 0);
+        let has_row = boss_rows.contains_key(&idx);
+        if !exists_meta && !has_row {
+            continue;
+        }
+        let i = usize::from(idx - 1);
+        let dead = meta.is_some_and(|m| (m.dead_mask & bit) != 0);
+        let (name, target_name, hp, hp_max, power, power_max, raid_target_icon) = boss_rows
+            .remove(&idx)
+            .unwrap_or_else(|| (String::new(), String::new(), None, None, None, None, 0));
+
+        let cast_kind_bits = meta.map_or(0, |m| (m.cast_kind_mask >> (2 * i)) & 0b11);
+        let casting = if let Some((spell_name, rem_text)) = cast_rows.remove(&idx) {
+            let kind = if cast_kind_bits == 2 {
+                "channel"
+            } else {
+                "cast"
+            }
+            .to_string();
+            let not_interruptible = meta.and_then(|m| {
+                if (m.ni_known_mask & bit) != 0 {
+                    Some((m.ni_val_mask & bit) != 0)
+                } else {
+                    None
+                }
+            });
+            let remaining_sec = parse_duration_text(Some(&rem_text));
+            Some(BossCastInfo {
+                kind,
+                spell_name,
+                remaining_sec,
+                remaining_text: rem_text,
+                not_interruptible,
+            })
+        } else {
+            None
+        };
+
+        let buff_key = format!("dom_b{idx}b");
+        let debuff_key = format!("dom_b{idx}d");
+        let buffs = decode_aura_group(glyph_available, glyph_modules.get(&buff_key));
+        let debuffs = decode_aura_group(glyph_available, glyph_modules.get(&debuff_key));
+        if !dead && glyph_modules.contains_key(&buff_key) && !buffs.complete {
+            all_complete = false;
+        }
+        if !dead && glyph_modules.contains_key(&debuff_key) && !debuffs.complete {
+            all_complete = false;
+        }
+
+        bosses.push(BossUnitState {
+            unit: format!("boss{idx}"),
+            index: idx,
+            exists: true,
+            dead,
+            name,
+            target_name,
+            raid_target_icon,
+            hp,
+            hp_max,
+            power,
+            power_max,
+            power_type: meta.map_or(0, |m| m.power_types[i]),
+            alt_power: meta.and_then(|m| m.alt_powers[i]),
+            alt_power_max: meta.and_then(|m| m.alt_power_maxes[i]),
+            casting,
+            buffs,
+            debuffs,
+        });
+    }
+
+    let available = mod_boss.is_some() || meta.is_some();
+    let complete = if bosses.is_empty() {
+        available && mod_boss.map_or(true, |m| m.complete)
+    } else {
+        available && all_complete
+    };
+
+    BossesState {
+        bosses,
+        available,
+        complete,
+        wow_ms: meta.map_or(0, |m| m.wow_ms),
     }
 }
 
@@ -572,6 +874,9 @@ pub struct LogFilterMeta {
     pub timestamp: bool,
     pub full_text: bool,
     pub is_temp_filter: bool,
+    pub unit_braces: bool,
+    pub spell_braces: bool,
+    pub item_braces: bool,
     pub dropped_in_addon: u64,
 }
 
@@ -587,6 +892,9 @@ pub fn decode_log_filter(v: &MpValue) -> Option<LogFilterMeta> {
                 timestamp: (flags & 8) != 0,
                 full_text: (flags & 16) != 0,
                 is_temp_filter: (flags & 32) != 0,
+                unit_braces: (flags & 64) != 0,
+                spell_braces: (flags & 128) != 0,
+                item_braces: (flags & 256) != 0,
                 filter_index: arr.get(1).and_then(mp_to_i64).unwrap_or(0) as i32,
                 filter_name: arr.get(2).and_then(mp_to_string).unwrap_or_default(),
                 source_flags: arr.get(3).and_then(mp_to_i64).unwrap_or(0) as u32,
@@ -622,6 +930,18 @@ pub fn decode_log_filter(v: &MpValue) -> Option<LogFilterMeta> {
                 .map_get("is_temp_filter")
                 .and_then(mp_to_bool)
                 .unwrap_or(false),
+            unit_braces: v
+                .map_get("unit_braces")
+                .and_then(mp_to_bool)
+                .unwrap_or(false),
+            spell_braces: v
+                .map_get("spell_braces")
+                .and_then(mp_to_bool)
+                .unwrap_or(false),
+            item_braces: v
+                .map_get("item_braces")
+                .and_then(mp_to_bool)
+                .unwrap_or(false),
             dropped_in_addon: v
                 .map_get("dropped_in_addon")
                 .and_then(mp_to_i64)
@@ -633,7 +953,7 @@ pub fn decode_log_filter(v: &MpValue) -> Option<LogFilterMeta> {
 }
 
 /// Extract ordered new combat log entries from `GlyphModule("dom_clog")` with `seq > *last_seq`.
-/// Updates `*last_seq` in place and computes exact `lost` gaps between consecutive entries.
+/// Supports both 3-column `[seq, wow_ms, text]` and legacy 2-column `[seq, text]` formats.
 pub fn extract_combat_log_entries(
     glyph_available: bool,
     mod_clog: Option<&GlyphModuleState>,
@@ -647,7 +967,7 @@ pub fn extract_combat_log_entries(
         return Vec::new();
     };
 
-    let mut fresh: Vec<(u64, String)> = Vec::new();
+    let mut fresh: Vec<(u64, i64, String)> = Vec::new();
     for row in &m.rows {
         if row.len() < 2 {
             continue;
@@ -662,25 +982,34 @@ pub fn extract_combat_log_entries(
         if seq <= *last_seq {
             continue;
         }
-        let Some(text_raw) = row[1].as_deref() else {
+        let (wow_ms, text_opt) = if row.len() >= 3 {
+            let ms = row[1]
+                .as_deref()
+                .and_then(|s| parse_int_or_none(Some(s)))
+                .unwrap_or(0);
+            (ms, row[2].as_deref())
+        } else {
+            (0, row[1].as_deref())
+        };
+        let Some(text_raw) = text_opt else {
             continue;
         };
         let text = text_raw.trim();
         if text.is_empty() {
             continue;
         }
-        fresh.push((seq, text.to_string()));
+        fresh.push((seq, wow_ms, text.to_string()));
     }
 
     if fresh.is_empty() {
         return Vec::new();
     }
 
-    fresh.sort_by_key(|(seq, _)| *seq);
-    fresh.dedup_by_key(|(seq, _)| *seq);
+    fresh.sort_by_key(|(seq, _, _)| *seq);
+    fresh.dedup_by_key(|(seq, _, _)| *seq);
 
     let mut out = Vec::with_capacity(fresh.len());
-    for (seq, text) in fresh {
+    for (seq, wow_ms, text) in fresh {
         if seq <= *last_seq {
             continue;
         }
@@ -692,6 +1021,7 @@ pub fn extract_combat_log_entries(
         *last_seq = seq;
         out.push(CombatLogEntryEvent {
             seq,
+            wow_ms,
             lost,
             text,
             received_at_ns,
@@ -720,6 +1050,9 @@ pub fn decode_combat_log_state(
         timestamp: meta.is_some_and(|m| m.timestamp),
         full_text: meta.is_some_and(|m| m.full_text),
         is_temp_filter: meta.is_some_and(|m| m.is_temp_filter),
+        unit_braces: meta.is_some_and(|m| m.unit_braces),
+        spell_braces: meta.is_some_and(|m| m.spell_braces),
+        item_braces: meta.is_some_and(|m| m.item_braces),
         dropped_in_addon: meta.map_or(0, |m| m.dropped_in_addon),
         last_seq,
         available: active_mod.is_some(),

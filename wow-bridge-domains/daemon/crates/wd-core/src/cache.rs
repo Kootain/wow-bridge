@@ -69,6 +69,7 @@ pub fn default_ttl_ms(domain: &str, method: &str) -> u64 {
         ("combat", "meter.session") => 5_000,
         ("combat", "meter.source") => 5_000,
         ("combat", "meter.summary") => 5_000,
+        ("social", "group.members") => 5_000,
         _ => 5_000,
     }
 }
@@ -252,6 +253,16 @@ impl SharedQueryCache {
         let before = self.entries.len();
         self.entries
             .retain(|k, _| !k.starts_with("combat:meter."));
+        let removed = before.saturating_sub(self.entries.len()) as u64;
+        if removed > 0 {
+            self.invalidations += removed;
+        }
+    }
+
+    /// Invalidate `social:group.*` snapshots when party/raid roster or icons change.
+    pub fn invalidate_social(&mut self) {
+        let before = self.entries.len();
+        self.entries.retain(|k, _| !k.starts_with("social:"));
         let removed = before.saturating_sub(self.entries.len()) as u64;
         if removed > 0 {
             self.invalidations += removed;

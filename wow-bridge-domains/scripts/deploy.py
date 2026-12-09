@@ -346,6 +346,10 @@ def start_daemon(*, dry_run: bool) -> None:
         return
 
     if IS_WINDOWS:
+        log_dir = DOMAINS_ROOT / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        out_log = log_dir / "wow-domains-daemon.out.log"
+        handle = open(out_log, "ab")
         creationflags = (
             getattr(subprocess, "DETACHED_PROCESS", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -355,11 +359,19 @@ def start_daemon(*, dry_run: bool) -> None:
             cmd,
             cwd=str(DOMAINS_ROOT),
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
             creationflags=creationflags,
-            close_fds=True,
+            close_fds=False,
         )
+        handle.close()
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        rotating_log = (
+            Path(local_app) / "wow-bridge" / "logs" / "wow-bridge-daemon.log"
+            if local_app
+            else out_log
+        )
+        log("START", f"Daemon logs -> {out_log} (rotating: {rotating_log})")
     else:
         log_dir = Path.home() / "Library" / "Logs" / "wow-bridge"
         log_dir.mkdir(parents=True, exist_ok=True)

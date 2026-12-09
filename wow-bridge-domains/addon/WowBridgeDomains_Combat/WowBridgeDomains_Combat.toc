@@ -13,4 +13,5 @@ Cooldowns.lua
 Events.lua
 Log.lua
 Meter.lua
+Boss.lua
 Domain.lua

@@ -23,6 +23,9 @@ class CombatLogState:
     timestamp: bool = False
     full_text: bool = False
     is_temp_filter: bool = False
+    unit_braces: bool = False
+    spell_braces: bool = False
+    item_braces: bool = False
     dropped_in_addon: int = 0
     last_seq: int = 0
     available: bool = False
@@ -33,6 +36,7 @@ class CombatLogState:
 class CombatLogEntryEvent:
     seq: int
     text: str
+    wow_ms: int = 0
     lost: int = 0
     received_at_ns: int = 0
 
@@ -65,6 +69,7 @@ class CombatLog(CapabilityBase):
                 CombatLogEntryEvent(
                     seq=int(d.get("seq", ev.seq)),
                     text=str(d.get("text", "")),
+                    wow_ms=int(d.get("wow_ms", 0)),
                     lost=int(d.get("lost", ev.lost)),
                     received_at_ns=int(d.get("received_at_ns", ev.received_at_ns)),
                 )

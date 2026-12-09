@@ -249,6 +249,10 @@ impl UplinkArbiter {
             }
         };
 
+        let items_desc: Vec<String> = items
+            .iter()
+            .map(|it| format!("{}:{}", it.ns, it.method))
+            .collect();
         if let Err(e) = self
             .worker
             .enqueue_lines(call_id, JobKind::Query, vec![line], true)
@@ -265,6 +269,13 @@ impl UplinkArbiter {
             );
             return;
         }
+        info!(
+            call_id,
+            client_id,
+            client_req_id,
+            items = %items_desc.join(","),
+            "enqueued uplink /wb9 q"
+        );
 
         let now = Instant::now();
         let count = items.len();
@@ -365,6 +376,16 @@ impl UplinkArbiter {
             );
             return;
         }
+        info!(
+            call_id,
+            client_id,
+            client_req_id,
+            ns = %ns,
+            method = %method,
+            streaming,
+            allow_hardware_click,
+            "enqueued uplink /wb9 c"
+        );
 
         let now = Instant::now();
         self.pending_calls.insert(

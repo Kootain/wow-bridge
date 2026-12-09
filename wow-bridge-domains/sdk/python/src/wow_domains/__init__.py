@@ -25,6 +25,7 @@ from wow_domains.base import (
 )
 from wow_domains.combat import (
     CombatAuras,
+    CombatBoss,
     CombatCasting,
     CombatCooldowns,
     CombatDispatch,
@@ -43,6 +44,7 @@ from wow_domains.inventory import (
     InventoryLoot,
     InventorySummary,
 )
+from wow_domains.social import SocialDomain, SocialGroup
 from wow_domains.world import WorldDomain, WorldNav, WorldZone
 
 __version__ = "0.1.0"
@@ -60,6 +62,7 @@ __all__ = [
     "CharacterProfile",
     "CharacterSpellbook",
     "CombatAuras",
+    "CombatBoss",
     "CombatCasting",
     "CombatCooldowns",
     "CombatDispatch",
@@ -81,6 +84,8 @@ __all__ = [
     "InventoryLoot",
     "InventorySummary",
     "NamespaceNotSubscribedError",
+    "SocialDomain",
+    "SocialGroup",
     "WorldDomain",
     "WorldNav",
     "WorldZone",

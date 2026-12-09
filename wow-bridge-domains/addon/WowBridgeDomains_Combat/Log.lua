@@ -22,11 +22,11 @@ end
 local Log = {}
 NS.Log = Log
 
-local WINDOW_SLOTS = 24
-local MAX_GLYPH_ROWS = WINDOW_SLOTS + 1 -- 24 active rows + 1 spare row so wb-glyph never flags cap-hit incomplete
+local WINDOW_SLOTS = 28
+local MAX_GLYPH_ROWS = WINDOW_SLOTS + 1 -- 28 active rows + 1 spare row so wb-glyph never flags cap-hit incomplete
 local MSG_FIELD_CHARS = 80
-local HOLD_SEC = 0.09                   -- minimum on-screen dwell time per slot (~5-6 frames @ 60 FPS)
-local DRAIN_TICK_SEC = 0.02             -- active only while FIFO queue is non-empty
+local HOLD_SEC = 0.05                   -- minimum on-screen dwell time per slot (~3 frames @ 60 FPS -> ~560 lines/s)
+local DRAIN_TICK_SEC = 0.015            -- active only while FIFO queue is non-empty
 local KEEPALIVE_TICK_SEC = 1.0          -- keep filtered events enabled & sync filter metadata
 local MAX_QUEUE = 2048
 
@@ -82,6 +82,9 @@ local function readFilterMeta(Util, droppedCount)
     local timestamp = false
     local fullText = false
     local isTemp = false
+    local unitBraces = false
+    local spellBraces = false
+    local itemBraces = false
     local sourceMask = 0
     local destMask = 0
     local enabledEvents = 0
@@ -105,6 +108,10 @@ local function readFilterMeta(Util, droppedCount)
             unitIcons = not not cur.settings.unitIcons
             timestamp = not not cur.settings.timestamp
             fullText = not not cur.settings.fullText
+            local bracesOn = cur.settings.braces ~= false
+            unitBraces = bracesOn and (not not cur.settings.unitBraces)
+            spellBraces = bracesOn and (not not cur.settings.spellBraces)
+            itemBraces = bracesOn and (not not cur.settings.itemBraces)
         end
         if type(cur.filters) == "table" then
             local bor = bit and bit.bor
@@ -140,6 +147,9 @@ local function readFilterMeta(Util, droppedCount)
     if timestamp       then flags = flags + 8 end
     if fullText        then flags = flags + 16 end
     if isTemp          then flags = flags + 32 end
+    if unitBraces      then flags = flags + 64 end
+    if spellBraces     then flags = flags + 128 end
+    if itemBraces      then flags = flags + 256 end
 
     -- Positional array (7 elements) on FAST channel:
     -- [flags_mask, filter_index, filter_name, source_flags, dest_flags, enabled_events_count, dropped_in_addon]
@@ -171,7 +181,7 @@ function Log.Mount(app)
     -- Circular on-screen glyph slots (1..WINDOW_SLOTS)
     local slots = {}
     for i = 1, WINDOW_SLOTS do
-        slots[i] = { seq = 0, msg = nil, writtenAt = 0 }
+        slots[i] = { seq = 0, wowMs = 0, msg = nil, writtenAt = 0 }
     end
     local nextSlot = 1
     local activeRows = 0
@@ -191,10 +201,12 @@ function Log.Mount(app)
         local s = slots[idx]
         if s and s.seq > 0 and s.msg ~= nil then
             mod:SetFieldText(idx, 1, tostring(s.seq))
-            mod:SetFieldText(idx, 2, s.msg)
+            mod:SetFieldText(idx, 2, tostring(s.wowMs or 0))
+            mod:SetFieldText(idx, 3, s.msg)
         else
             mod:SetFieldText(idx, 1, "")
             mod:SetFieldText(idx, 2, "")
+            mod:SetFieldText(idx, 3, "")
         end
     end
 
@@ -207,10 +219,11 @@ function Log.Mount(app)
         mod:SetRowCount(activeRows)
     end
 
-    local function writeToNextSlot(seq, msg, now)
+    local function writeToNextSlot(seq, wowMs, msg, now)
         local idx = nextSlot
         local s = slots[idx]
         s.seq = seq
+        s.wowMs = wowMs
         s.msg = msg
         s.writtenAt = now
 
@@ -248,7 +261,7 @@ function Log.Mount(app)
                 qTail = 0
             end
             if item then
-                writeToNextSlot(item.seq, item.msg, now)
+                writeToNextSlot(item.seq, item.wowMs, item.msg, now)
             end
         end
         if qCount == 0 then
@@ -265,11 +278,12 @@ function Log.Mount(app)
 
     local function enqueueMessage(msg)
         local now = nowSec()
+        local wowMs = math.floor(now * 1000 + 0.5)
         nextSeq = nextSeq + 1
         local seq = nextSeq
 
         if qCount == 0 and canWriteNextSlot(now) then
-            writeToNextSlot(seq, msg, now)
+            writeToNextSlot(seq, wowMs, msg, now)
             return
         end
 
@@ -283,14 +297,14 @@ function Log.Mount(app)
         end
 
         qTail = qTail + 1
-        queue[qTail] = { seq = seq, msg = msg }
+        queue[qTail] = { seq = seq, wowMs = wowMs, msg = msg }
         qCount = qCount + 1
         startDrainTicker()
     end
 
     glyphMod = app:GlyphModule("dom_clog", {
         kind = "rows",
-        fields = { 6, MSG_FIELD_CHARS },
+        fields = { 6, 9, MSG_FIELD_CHARS },
         maxRows = MAX_GLYPH_ROWS,
         onRebuild = rebuildGlyph,
     })
