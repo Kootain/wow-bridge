@@ -1408,6 +1408,8 @@ do
     local isShown = AuctionHouseFrame.IsShown
     AuctionHouseFrame.IsShown = function() return false end
     cleanRead()
+    WowDomainsDB.auctionReplicateBuyoutPerUnit = nil
+    assert(loadfile(root .. "WowBridgeDomains_Auction/Replicate.lua"))("WowBridgeDomains_Auction", NS)
     assert(loadfile(root .. "WowBridgeDomains_Auction/DumpSchedule.lua"))("WowBridgeDomains_Auction", NS)
     cleanRead = NS.Read.Mount(app)
     AuctionHouseFrame.IsShown = isShown
@@ -1487,6 +1489,34 @@ do
     assert(capped.final.raw_count == 34 and cappedRow[2] == 1100 and cappedRow[3] == 2033)
     assert(#cappedRow[5] == 0 and cappedRow[6] == 1000000 and cappedRow[7] == 1000000 and cappedRow[8] == 1)
     assert(#cappedRow[9] == 32 and cappedRow[9][1][1] == 1100 and cappedRow[9][32][1] == 4200)
+    -- When GetRealmName/GetNormalizedRealmName return empty (e.g. _forever_ 1.60), fall back cleanly.
+    local prevNorm, prevFull, prevRealmID, prevGUID = GetNormalizedRealmName, UnitFullName, GetRealmID, UnitGUID
+    GetRealmName = function() return "" end
+    GetNormalizedRealmName = function() return "" end
+    UnitFullName = function() return "WatchPlayer", "Marketone" end
+    GetRealmID = function() return 95 end
+    UnitGUID = function() return "Player-95-00ABCDEF" end
+    assert(WowDomains.Util.RealmName() == "Marketone")
+    UnitFullName = function() return "WatchPlayer", "" end
+    assert(WowDomains.Util.RealmName() == "95")
+    GetRealmID = function() return 0 end
+    assert(WowDomains.Util.RealmName() == "95")
+    UnitGUID = function() return "Player-0-00ABCDEF" end
+    assert(WowDomains.Util.RealmName() == "")
+    GetRealmID = function() return 95 end
+    data = { { 15, 2, 100 } }
+    receipt("dump.schedule.start", owner)
+    step(1000)
+    step()
+    assert(replicateCalls == 9 and states.status()[13].running)
+    event("REPLICATE_ITEM_LIST_UPDATE")
+    step()
+    step()
+    step()
+    assert(#scheduledFrames == 9 and scheduledFrames[7].kind == "start" and scheduledFrames[7].realm == "95")
+    assert(scheduledFrames[9].kind == "finish")
+    receipt("dump.schedule.stop", owner)
+    GetNormalizedRealmName, UnitFullName, GetRealmID, UnitGUID = prevNorm, prevFull, prevRealmID, prevGUID
     GetRealmName, UnitName = previousRealm, previousUnitName
     GetSubZoneText, UnitFactionGroup = previousSubZone, previousFaction
 end

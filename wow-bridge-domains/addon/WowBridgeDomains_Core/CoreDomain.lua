@@ -83,10 +83,7 @@ local function pushRegistryStream()
 end
 
 local function refreshHubCache(shouldPushStream)
-    local realmName = Util.SafeStr(GetRealmName)
-    if realmName == "" and GetNormalizedRealmName then
-        realmName = Util.SafeStr(GetNormalizedRealmName)
-    end
+    local realmName = Util.RealmName()
     -- Positional array: [schema_ver, character, realm, flags_mask] (~18B)
     CoreDomain.hubCache = {
         WowDomains.SCHEMA_VERSION,

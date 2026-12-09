@@ -205,10 +205,7 @@ local function scanEquipment(Util)
 end
 
 local function buildProfileSnapshot(Util, includeUnlearned)
-    local realm = Util.SafeStr(GetRealmName)
-    if realm == "" and GetNormalizedRealmName then
-        realm = Util.SafeStr(GetNormalizedRealmName)
-    end
+    local realm = Util.RealmName()
 
     local className, classFile = "", ""
     if UnitClass then

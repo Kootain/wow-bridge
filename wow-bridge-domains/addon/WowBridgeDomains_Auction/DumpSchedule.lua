@@ -51,8 +51,7 @@ end
 local function source(read)
     local market = read.marketHouse
     if market ~= "alliance" and market ~= "horde" and market ~= "neutral" then return end
-    local realm = WowDomains.Util.SafeStr(GetRealmName)
-    if realm == "" then realm = WowDomains.Util.SafeStr(GetNormalizedRealmName) end
+    local realm = WowDomains.Util.RealmName()
     local character = WowDomains.Util.SafeUnitName and WowDomains.Util.SafeUnitName("player")
         or WowDomains.Util.SafeStr(UnitName, "player")
     if realm == "" or character == "" then return end

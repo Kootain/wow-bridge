@@ -53,6 +53,36 @@ function Util.SafeStr(fn, ...)
     return tostring(val)
 end
 
+function Util.RealmName()
+    local realm = Util.SafeStr(GetRealmName)
+    if realm:match("%S") then return realm end
+    if GetNormalizedRealmName then
+        realm = Util.SafeStr(GetNormalizedRealmName)
+        if realm:match("%S") then return realm end
+    end
+    if UnitFullName then
+        local ok, _, unitRealm = pcall(UnitFullName, "player")
+        if ok and unitRealm ~= nil and not Util.IsSecret(unitRealm) then
+            realm = tostring(unitRealm)
+            if realm:match("%S") then return realm end
+        end
+    end
+    if GetRealmID then
+        local id = Util.SafeNumOrNil(GetRealmID)
+        if id and id > 0 then
+            return tostring(math.floor(id))
+        end
+    end
+    if UnitGUID then
+        local guid = Util.SafeStr(UnitGUID, "player")
+        local serverId = guid:match("^Player%-(%d+)%-")
+        if serverId and serverId ~= "0" then
+            return serverId
+        end
+    end
+    return ""
+end
+
 function Util.SafeVal(val, fallback)
     if val == nil or Util.IsSecret(val) then
         return fallback
