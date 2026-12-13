@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use tracing::{info, warn};
 use wb_proto::minipack;
 use wb_types::ipc::{GlyphModuleState, StateSlotEntry};
 use wb_types::proto::CodecKind;
@@ -19,7 +20,7 @@ use crate::decoder::auction::decode_auction_status;
 use crate::decoder::combat::{
     decode_auras, decode_boss_meta, decode_bosses, decode_casting, decode_combat_log_state,
     decode_cooldowns, decode_log_filter, decode_meter_state, decode_vitals, decode_vitals_meta,
-    extract_combat_log_entries, BossMeta, LogFilterMeta, VitalsMeta,
+    extract_combat_log_entries, BossMeta, CombatLogMetricsTracker, LogFilterMeta, VitalsMeta,
 };
 use crate::decoder::core::{
     decode_apps_map, decode_hub_base, decode_legacy_caps, decode_registry_stream, merge_hub_state,
@@ -220,6 +221,8 @@ pub struct DomainStore {
     boss_meta: Option<BossMeta>,
     log_filter: Option<LogFilterMeta>,
     combat_log_last_seq: u64,
+    combat_log_metrics: CombatLogMetricsTracker,
+    last_logged_clog_congestion: String,
     pending_combat_log_events: Vec<CombatLogEntryEvent>,
     glyph_available: bool,
     glyph_modules: BTreeMap<String, GlyphModuleState>,
@@ -327,6 +330,8 @@ impl DomainStore {
         self.boss_meta = None;
         self.log_filter = None;
         self.combat_log_last_seq = 0;
+        self.combat_log_metrics.reset();
+        self.last_logged_clog_congestion.clear();
         self.pending_combat_log_events.clear();
         self.glyph_available = false;
         self.glyph_modules.clear();
@@ -408,6 +413,8 @@ impl DomainStore {
                 ("domain.combat", "log_filter") => {
                     if let Some(meta) = decode_log_filter(&val) {
                         if self.log_filter.as_ref() != Some(&meta) {
+                            self.combat_log_metrics
+                                .observe_filter_meta(&meta, now_unix_ns());
                             self.log_filter = Some(meta);
                             recompute_log = true;
                         }
@@ -623,14 +630,48 @@ impl DomainStore {
         if self.log_filter.is_none() && mod_clog.is_none() && self.log.is_none() {
             return false;
         }
-        let next = Some(decode_combat_log_state(
+        let now_ns = now_unix_ns();
+        let next = decode_combat_log_state(
             self.log_filter.as_ref(),
             self.glyph_available,
             mod_clog,
             self.combat_log_last_seq,
-        ));
-        if self.log != next {
-            self.log = next;
+            &self.combat_log_metrics,
+            now_ns,
+        );
+        if next.congestion != self.last_logged_clog_congestion {
+            let prev = if self.last_logged_clog_congestion.is_empty() {
+                "ok"
+            } else {
+                self.last_logged_clog_congestion.as_str()
+            };
+            if next.congestion != "ok" {
+                warn!(
+                    level = %next.congestion,
+                    queue_depth = next.queue_depth,
+                    queue_peak = next.queue_peak,
+                    queue_lag_ms = next.queue_lag_ms,
+                    e2e_lag_ms = next.e2e_lag_ms,
+                    e2e_lag_p95_ms = next.e2e_lag_p95_ms,
+                    lines_per_sec = next.lines_per_sec,
+                    lost_total = next.lost_total,
+                    dropped_in_addon = next.dropped_in_addon,
+                    "combat.log congestion detected"
+                );
+            } else if prev != "ok" {
+                info!(
+                    prev_level = %prev,
+                    queue_depth = next.queue_depth,
+                    e2e_lag_ms = next.e2e_lag_ms,
+                    lines_per_sec = next.lines_per_sec,
+                    "combat.log congestion cleared"
+                );
+            }
+            self.last_logged_clog_congestion = next.congestion.clone();
+        }
+        let next_opt = Some(next);
+        if self.log != next_opt {
+            self.log = next_opt;
             true
         } else {
             false
@@ -731,13 +772,15 @@ impl DomainStore {
 
         let mod_clog = self.glyph_modules.get("dom_clog");
         if mod_clog.is_some() {
+            let now_ns = now_unix_ns();
             let entries = extract_combat_log_entries(
                 self.glyph_available,
                 mod_clog,
                 &mut self.combat_log_last_seq,
-                now_unix_ns(),
+                now_ns,
             );
             if !entries.is_empty() {
+                self.combat_log_metrics.observe_entries(&entries, now_ns);
                 self.pending_combat_log_events.extend(entries);
             }
         }

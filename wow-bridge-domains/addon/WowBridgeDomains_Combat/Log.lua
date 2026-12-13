@@ -66,7 +66,7 @@ local function sumNumericFlagMap(flagMap)
     return mask
 end
 
-local function readFilterMeta(Util, droppedCount)
+local function readFilterMeta(Util, droppedCount, queueDepth, queuePeak, queueLagMs)
     local filteredEnabled = false
     if C_CombatLog and C_CombatLog.AreFilteredEventsEnabled then
         filteredEnabled = Util.SafeBool(C_CombatLog.AreFilteredEventsEnabled)
@@ -151,8 +151,9 @@ local function readFilterMeta(Util, droppedCount)
     if spellBraces     then flags = flags + 128 end
     if itemBraces      then flags = flags + 256 end
 
-    -- Positional array (7 elements) on FAST channel:
-    -- [flags_mask, filter_index, filter_name, source_flags, dest_flags, enabled_events_count, dropped_in_addon]
+    -- Positional array (10 elements; indices 1..7 backward-compatible) on FAST channel:
+    -- [flags_mask, filter_index, filter_name, source_flags, dest_flags, enabled_events_count,
+    --  dropped_in_addon, queue_depth, queue_peak, queue_lag_ms]
     return {
         flags,
         filterIdx,
@@ -161,6 +162,9 @@ local function readFilterMeta(Util, droppedCount)
         destMask,
         enabledEvents,
         droppedCount or 0,
+        queueDepth or 0,
+        queuePeak or 0,
+        queueLagMs or 0,
     }
 end
 
@@ -192,9 +196,29 @@ function Log.Mount(app)
     local qHead = 1
     local qTail = 0
     local qCount = 0
+    local queuePeak = 0
+    local lastQueueLagMs = 0
     local droppedCount = 0
 
-    local cachedFilterMeta = readFilterMeta(Util, droppedCount)
+    local cachedFilterMeta = readFilterMeta(Util, droppedCount, qCount, queuePeak, lastQueueLagMs)
+
+    local function syncLiveQueueMetrics(now)
+        if not cachedFilterMeta then
+            return
+        end
+        local lagMs = lastQueueLagMs
+        if qCount > 0 then
+            local headItem = queue[qHead]
+            if headItem and headItem.wowMs then
+                local nowMs = math.floor((now or nowSec()) * 1000 + 0.5)
+                lagMs = math.max(0, nowMs - headItem.wowMs)
+            end
+        end
+        cachedFilterMeta[7] = droppedCount
+        cachedFilterMeta[8] = qCount
+        cachedFilterMeta[9] = queuePeak
+        cachedFilterMeta[10] = lagMs
+    end
 
     local function syncGlyphRow(mod, idx)
         if not mod then return end
@@ -251,6 +275,7 @@ function Log.Mount(app)
 
     local function drainQueue()
         local now = nowSec()
+        local nowMs = math.floor(now * 1000 + 0.5)
         while qCount > 0 and canWriteNextSlot(now) do
             local item = queue[qHead]
             queue[qHead] = nil
@@ -261,12 +286,14 @@ function Log.Mount(app)
                 qTail = 0
             end
             if item then
+                lastQueueLagMs = math.max(0, nowMs - (item.wowMs or nowMs))
                 writeToNextSlot(item.seq, item.wowMs, item.msg, now)
             end
         end
         if qCount == 0 then
             stopDrainTicker()
         end
+        syncLiveQueueMetrics(now)
     end
 
     local function startDrainTicker()
@@ -283,7 +310,9 @@ function Log.Mount(app)
         local seq = nextSeq
 
         if qCount == 0 and canWriteNextSlot(now) then
+            lastQueueLagMs = 0
             writeToNextSlot(seq, wowMs, msg, now)
+            syncLiveQueueMetrics(now)
             return
         end
 
@@ -293,12 +322,16 @@ function Log.Mount(app)
             qHead = qHead + 1
             qCount = qCount - 1
             droppedCount = droppedCount + 1
-            cachedFilterMeta = readFilterMeta(Util, droppedCount)
+            cachedFilterMeta = readFilterMeta(Util, droppedCount, qCount, queuePeak, lastQueueLagMs)
         end
 
         qTail = qTail + 1
         queue[qTail] = { seq = seq, wowMs = wowMs, msg = msg }
         qCount = qCount + 1
+        if qCount > queuePeak then
+            queuePeak = qCount
+        end
+        syncLiveQueueMetrics(now)
         startDrainTicker()
     end
 
@@ -311,6 +344,7 @@ function Log.Mount(app)
     rebuildGlyph(glyphMod)
 
     app:State("log_filter", function()
+        syncLiveQueueMetrics()
         return cachedFilterMeta
     end)
 
@@ -333,7 +367,8 @@ function Log.Mount(app)
                     pcall(C_CombatLog.SetFilteredEventsEnabled, true)
                 end
             end
-            cachedFilterMeta = readFilterMeta(Util, droppedCount)
+            cachedFilterMeta = readFilterMeta(Util, droppedCount, qCount, queuePeak, lastQueueLagMs)
+            syncLiveQueueMetrics()
         end)
     end
 

@@ -812,7 +812,7 @@ fn raid_boss_social_group_and_enhanced_combat_log_events() {
 
     let mut store = DomainStore::new();
 
-    // 1. Enhanced combat.log: braces flags + 3-column [seq, wow_ms, text]
+    // 1. Enhanced combat.log: braces flags + queue/lag telemetry + 3-column [seq, wow_ms, text]
     let lf_arr = MpValue::Array(vec![
         MpValue::UInt(1 | 2 | 64 | 128 | 256), // enabled | restricted | unit/spell/item braces
         MpValue::UInt(3),
@@ -821,10 +821,16 @@ fn raid_boss_social_group_and_enhanced_combat_log_events() {
         MpValue::UInt(0x0511),
         MpValue::UInt(11),
         MpValue::UInt(0),
+        MpValue::UInt(32),  // queue_depth -> triggers "elevated"
+        MpValue::UInt(64),  // queue_peak
+        MpValue::UInt(260), // queue_lag_ms
     ]);
     let lf_meta = decode_log_filter(&lf_arr).unwrap();
     assert!(lf_meta.unit_braces && lf_meta.spell_braces && lf_meta.item_braces);
     assert!(!lf_meta.timestamp && !lf_meta.full_text);
+    assert_eq!(lf_meta.queue_depth, 32);
+    assert_eq!(lf_meta.queue_peak, 64);
+    assert_eq!(lf_meta.queue_lag_ms, 260);
 
     // 2. Boss meta + dom_boss + dom_bcast + boss1 AuraContainer
     let boss_meta = MpValue::Array(vec![
@@ -1161,6 +1167,29 @@ fn raid_boss_social_group_and_enhanced_combat_log_events() {
     let snap = store.build_snapshot(CapMask::ALL);
     assert!(snap.combat.as_ref().unwrap().boss.is_some());
     assert!(snap.social.as_ref().unwrap().group.is_some());
+    let log_st = store.log.as_ref().unwrap();
+    assert_eq!(log_st.queue_depth, 32);
+    assert_eq!(log_st.queue_peak, 64);
+    assert_eq!(log_st.queue_lag_ms, 260);
+    assert!(log_st.lines_per_sec >= 1);
+    assert_eq!(log_st.congestion, "elevated");
+
+    // Push congested filter telemetry (queue_depth=250, queue_lag_ms=900)
+    let lf_congested = MpValue::Array(vec![
+        MpValue::UInt(1 | 2 | 64 | 128 | 256),
+        MpValue::UInt(3),
+        MpValue::Str("Raid".into()),
+        MpValue::UInt(0x8048),
+        MpValue::UInt(0x0511),
+        MpValue::UInt(11),
+        MpValue::UInt(1),
+        MpValue::UInt(250),
+        MpValue::UInt(250),
+        MpValue::UInt(900),
+    ]);
+    let d_cong = store.apply_state_slots(&[mp_slot("domain.combat", "log_filter", &lf_congested)]);
+    assert!(d_cong.changed.contains(CapMask::COMBAT_LOG));
+    assert_eq!(store.log.as_ref().unwrap().congestion, "congested");
 
     let d_epoch = store.on_epoch_changed();
     assert!(d_epoch.removed.contains(CapMask::COMBAT_BOSS));

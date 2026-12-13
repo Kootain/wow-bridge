@@ -27,6 +27,14 @@ class CombatLogState:
     spell_braces: bool = False
     item_braces: bool = False
     dropped_in_addon: int = 0
+    queue_depth: int = 0
+    queue_peak: int = 0
+    queue_lag_ms: int = 0
+    e2e_lag_ms: int = 0
+    e2e_lag_p95_ms: int = 0
+    lines_per_sec: int = 0
+    lost_total: int = 0
+    congestion: str = "ok"
     last_seq: int = 0
     available: bool = False
     complete: bool = False

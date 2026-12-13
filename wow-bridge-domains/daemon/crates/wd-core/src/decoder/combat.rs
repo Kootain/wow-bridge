@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use wb_proto::minipack::MpValue;
 use wb_types::ipc::GlyphModuleState;
@@ -878,9 +878,12 @@ pub struct LogFilterMeta {
     pub spell_braces: bool,
     pub item_braces: bool,
     pub dropped_in_addon: u64,
+    pub queue_depth: u32,
+    pub queue_peak: u32,
+    pub queue_lag_ms: u32,
 }
 
-/// Decode `State("domain.combat", "log_filter")` (7-element Plan A array + legacy map).
+/// Decode `State("domain.combat", "log_filter")` (10-element Plan A array + legacy 7-element/map).
 pub fn decode_log_filter(v: &MpValue) -> Option<LogFilterMeta> {
     match v {
         MpValue::Array(arr) => {
@@ -901,6 +904,9 @@ pub fn decode_log_filter(v: &MpValue) -> Option<LogFilterMeta> {
                 dest_flags: arr.get(4).and_then(mp_to_i64).unwrap_or(0) as u32,
                 enabled_events_count: arr.get(5).and_then(mp_to_i64).unwrap_or(0) as i32,
                 dropped_in_addon: arr.get(6).and_then(mp_to_i64).unwrap_or(0).max(0) as u64,
+                queue_depth: arr.get(7).and_then(mp_to_i64).unwrap_or(0).max(0) as u32,
+                queue_peak: arr.get(8).and_then(mp_to_i64).unwrap_or(0).max(0) as u32,
+                queue_lag_ms: arr.get(9).and_then(mp_to_i64).unwrap_or(0).max(0) as u32,
             })
         }
         MpValue::Map(_) => Some(LogFilterMeta {
@@ -947,8 +953,145 @@ pub fn decode_log_filter(v: &MpValue) -> Option<LogFilterMeta> {
                 .and_then(mp_to_i64)
                 .unwrap_or(0)
                 .max(0) as u64,
+            queue_depth: v
+                .map_get("queue_depth")
+                .and_then(mp_to_i64)
+                .unwrap_or(0)
+                .max(0) as u32,
+            queue_peak: v
+                .map_get("queue_peak")
+                .and_then(mp_to_i64)
+                .unwrap_or(0)
+                .max(0) as u32,
+            queue_lag_ms: v
+                .map_get("queue_lag_ms")
+                .and_then(mp_to_i64)
+                .unwrap_or(0)
+                .max(0) as u32,
         }),
         _ => None,
+    }
+}
+
+/// Rolling latency, throughput, loss, and congestion tracker for `combat.log`.
+#[derive(Debug, Default)]
+pub struct CombatLogMetricsTracker {
+    clock_offset_ms: Option<i64>,
+    recent_lags_ms: VecDeque<u32>,
+    recent_arrival_ns: VecDeque<u64>,
+    last_e2e_lag_ms: u32,
+    lost_total: u64,
+    last_lost_at_ns: Option<u64>,
+    last_dropped_in_addon: u64,
+    last_drop_at_ns: Option<u64>,
+}
+
+impl CombatLogMetricsTracker {
+    const LAG_WINDOW: usize = 64;
+    const RATE_WINDOW_NS: u64 = 1_000_000_000;
+    const LOSS_HOLD_NS: u64 = 5_000_000_000;
+    const DROP_HOLD_NS: u64 = 10_000_000_000;
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn observe_entries(&mut self, entries: &[CombatLogEntryEvent], now_ns: u64) {
+        for ev in entries {
+            let arrival_ns = if ev.received_at_ns > 0 {
+                ev.received_at_ns
+            } else {
+                now_ns
+            };
+            self.recent_arrival_ns.push_back(arrival_ns);
+            if ev.lost > 0 {
+                self.lost_total = self.lost_total.saturating_add(u64::from(ev.lost));
+                self.last_lost_at_ns = Some(arrival_ns);
+            }
+            if ev.wow_ms > 0 && arrival_ns > 0 {
+                let arrival_ms = (arrival_ns / 1_000_000) as i64;
+                let raw_diff = arrival_ms - ev.wow_ms;
+                let base = match self.clock_offset_ms {
+                    Some(prev) if raw_diff < prev => {
+                        self.clock_offset_ms = Some(raw_diff);
+                        raw_diff
+                    }
+                    Some(prev) => prev,
+                    None => {
+                        self.clock_offset_ms = Some(raw_diff);
+                        raw_diff
+                    }
+                };
+                let lag = (raw_diff - base).clamp(0, 60_000) as u32;
+                self.last_e2e_lag_ms = lag;
+                if self.recent_lags_ms.len() >= Self::LAG_WINDOW {
+                    self.recent_lags_ms.pop_front();
+                }
+                self.recent_lags_ms.push_back(lag);
+            }
+        }
+        self.prune(now_ns);
+    }
+
+    pub fn observe_filter_meta(&mut self, meta: &LogFilterMeta, now_ns: u64) {
+        if meta.dropped_in_addon > self.last_dropped_in_addon {
+            self.last_dropped_in_addon = meta.dropped_in_addon;
+            self.last_drop_at_ns = Some(now_ns);
+        }
+        self.prune(now_ns);
+    }
+
+    fn prune(&mut self, now_ns: u64) {
+        while let Some(&ts) = self.recent_arrival_ns.front() {
+            if now_ns.saturating_sub(ts) > Self::RATE_WINDOW_NS {
+                self.recent_arrival_ns.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn lines_per_sec(&self) -> u32 {
+        self.recent_arrival_ns.len() as u32
+    }
+
+    pub fn e2e_lag_ms(&self) -> u32 {
+        self.last_e2e_lag_ms
+    }
+
+    pub fn e2e_lag_p95_ms(&self) -> u32 {
+        if self.recent_lags_ms.is_empty() {
+            return 0;
+        }
+        let mut sorted: Vec<u32> = self.recent_lags_ms.iter().copied().collect();
+        sorted.sort_unstable();
+        let idx = ((sorted.len().saturating_mul(95)) / 100).min(sorted.len() - 1);
+        sorted[idx]
+    }
+
+    pub fn lost_total(&self) -> u64 {
+        self.lost_total
+    }
+
+    pub fn classify_congestion(&self, meta: Option<&LogFilterMeta>, now_ns: u64) -> &'static str {
+        let qd = meta.map_or(0, |m| m.queue_depth);
+        let ql = meta.map_or(0, |m| m.queue_lag_ms);
+        let e2e = self.last_e2e_lag_ms;
+        let p95 = self.e2e_lag_p95_ms();
+        let recent_lost = self
+            .last_lost_at_ns
+            .is_some_and(|ts| now_ns.saturating_sub(ts) <= Self::LOSS_HOLD_NS);
+        let recent_drop = self
+            .last_drop_at_ns
+            .is_some_and(|ts| now_ns.saturating_sub(ts) <= Self::DROP_HOLD_NS);
+
+        if qd >= 200 || ql >= 800 || e2e >= 1000 || recent_lost || recent_drop {
+            "congested"
+        } else if qd >= 28 || ql >= 250 || e2e >= 350 || p95 >= 400 {
+            "elevated"
+        } else {
+            "ok"
+        }
     }
 }
 
@@ -1030,12 +1173,15 @@ pub fn extract_combat_log_entries(
     out
 }
 
-/// Merge `log_filter` metadata, `GlyphModule("dom_clog")` status, and `last_seq` into `CombatLogState`.
+/// Merge `log_filter` metadata, `GlyphModule("dom_clog")` status, `last_seq`, and live telemetry
+/// into `CombatLogState`.
 pub fn decode_combat_log_state(
     meta: Option<&LogFilterMeta>,
     glyph_available: bool,
     mod_clog: Option<&GlyphModuleState>,
     last_seq: u64,
+    metrics: &CombatLogMetricsTracker,
+    now_ns: u64,
 ) -> CombatLogState {
     let active_mod = if glyph_available { mod_clog } else { None };
     CombatLogState {
@@ -1054,6 +1200,14 @@ pub fn decode_combat_log_state(
         spell_braces: meta.is_some_and(|m| m.spell_braces),
         item_braces: meta.is_some_and(|m| m.item_braces),
         dropped_in_addon: meta.map_or(0, |m| m.dropped_in_addon),
+        queue_depth: meta.map_or(0, |m| m.queue_depth),
+        queue_peak: meta.map_or(0, |m| m.queue_peak),
+        queue_lag_ms: meta.map_or(0, |m| m.queue_lag_ms),
+        e2e_lag_ms: metrics.e2e_lag_ms(),
+        e2e_lag_p95_ms: metrics.e2e_lag_p95_ms(),
+        lines_per_sec: metrics.lines_per_sec(),
+        lost_total: metrics.lost_total(),
+        congestion: metrics.classify_congestion(meta, now_ns).to_string(),
         last_seq,
         available: active_mod.is_some(),
         complete: active_mod.is_some_and(|m| m.complete),

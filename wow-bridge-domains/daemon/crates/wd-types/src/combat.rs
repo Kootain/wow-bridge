@@ -344,8 +344,13 @@ pub struct BossesState {
     pub wow_ms: i64,
 }
 
-/// Decoded `combat.log` state merging `State("log_filter")` and `GlyphModule("dom_clog")`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+fn default_congestion_ok() -> String {
+    "ok".to_string()
+}
+
+/// Decoded `combat.log` state merging `State("log_filter")`, `GlyphModule("dom_clog")`, and
+/// live queue/latency/congestion telemetry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CombatLogState {
     pub enabled: bool,
@@ -363,9 +368,51 @@ pub struct CombatLogState {
     pub spell_braces: bool,
     pub item_braces: bool,
     pub dropped_in_addon: u64,
+    pub queue_depth: u32,
+    pub queue_peak: u32,
+    pub queue_lag_ms: u32,
+    pub e2e_lag_ms: u32,
+    pub e2e_lag_p95_ms: u32,
+    pub lines_per_sec: u32,
+    pub lost_total: u64,
+    #[serde(default = "default_congestion_ok")]
+    pub congestion: String,
     pub last_seq: u64,
     pub available: bool,
     pub complete: bool,
+}
+
+impl Default for CombatLogState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            restricted: false,
+            filter_index: 0,
+            filter_name: String::new(),
+            source_flags: 0,
+            dest_flags: 0,
+            enabled_events_count: 0,
+            unit_icons: false,
+            timestamp: false,
+            full_text: false,
+            is_temp_filter: false,
+            unit_braces: false,
+            spell_braces: false,
+            item_braces: false,
+            dropped_in_addon: 0,
+            queue_depth: 0,
+            queue_peak: 0,
+            queue_lag_ms: 0,
+            e2e_lag_ms: 0,
+            e2e_lag_p95_ms: 0,
+            lines_per_sec: 0,
+            lost_total: 0,
+            congestion: default_congestion_ok(),
+            last_seq: 0,
+            available: false,
+            complete: false,
+        }
+    }
 }
 
 /// Single ordered combat log line decoded from `GlyphModule("dom_clog")` and emitted as `combat.log`.

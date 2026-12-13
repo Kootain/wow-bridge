@@ -1511,6 +1511,12 @@ class DomainOverlayWindow(QWidget):
                 "spell_braces": cl.spell_braces,
                 "item_braces": cl.item_braces,
                 "dropped_in_addon": cl.dropped_in_addon,
+                "lost_total": cl.lost_total,
+                "congestion": cl.congestion,
+                "queue_depth": cl.queue_depth if cl.congestion != "ok" or cl.queue_depth >= 10 else 0,
+                "queue_peak": cl.queue_peak,
+                "queue_lag_ms": cl.queue_lag_ms if cl.congestion != "ok" or cl.queue_lag_ms >= 50 else 0,
+                "e2e_lag_p95_ms": cl.e2e_lag_p95_ms if cl.congestion != "ok" else 0,
                 "available": cl.available,
                 "complete": cl.complete,
             })
@@ -1817,11 +1823,14 @@ class DomainOverlayWindow(QWidget):
                 f"{'S' if cl.spell_braces else '-'}"
                 f"{'I' if cl.item_braces else '-'}"
             )
+            cong_map = {"ok": ("正常", "#16a34a"), "elevated": ("排队", "#d97706"), "congested": ("拥堵", "#dc2626")}
+            c_lbl, c_col = cong_map.get(cl.congestion, ("正常", "#16a34a"))
             self._combat_log_meta_lbl.setText(
                 f"过滤器: <b>{escape(cl.filter_name or '-')}</b> (#{cl.filter_index}) · "
-                f"{_pill('开启', cl.enabled, '#16a34a')} · 括号={braces_txt} · "
-                f"事件={cl.enabled_events_count} · seq={cl.last_seq} · "
-                f"glyph={cl.available}/{cl.complete}"
+                f"{_pill('开启', cl.enabled, '#16a34a')} {_pill(c_lbl, True, c_col)} · 括号={braces_txt} · "
+                f"速率={cl.lines_per_sec}/s · 队列={cl.queue_depth}(峰{cl.queue_peak}) · "
+                f"延迟={cl.queue_lag_ms}/{cl.e2e_lag_ms}ms(p95 {cl.e2e_lag_p95_ms}ms) · "
+                f"丢={cl.lost_total} · seq={cl.last_seq}"
             )
             if self._battle_log:
                 self._combat_log_feed_lbl.setText(
@@ -1993,12 +2002,20 @@ class DomainOverlayWindow(QWidget):
                 if warns
                 else ""
             )
+            cong_map = {"ok": ("流畅", "#16a34a"), "elevated": ("排队", "#d97706"), "congested": ("拥堵", "#dc2626")}
+            c_lbl, c_col = cong_map.get(cl.congestion, ("流畅", "#16a34a"))
             health_lines.append(
                 f"日志: <b>{escape(cl.filter_name or '-')}</b> (#{cl.filter_index}) "
-                f"{_pill('括号 ' + braces_str, all_braces, '#16a34a')} · "
+                f"{_pill('括号 ' + braces_str, all_braces, '#16a34a')} "
+                f"{_pill(c_lbl, True, c_col)} · "
                 f"事件={cl.enabled_events_count} · seq={cl.last_seq} · "
                 f"glyph={'OK' if (cl.available and cl.complete) else f'{cl.available}/{cl.complete}'}"
                 f"{warn_html}"
+            )
+            health_lines.append(
+                f"传输: <b>{cl.lines_per_sec}</b> 条/s · 队列={cl.queue_depth}(峰{cl.queue_peak}) · "
+                f"插件延迟={cl.queue_lag_ms}ms · E2E={cl.e2e_lag_ms}ms(p95 {cl.e2e_lag_p95_ms}ms) · "
+                f"累计丢行={cl.lost_total}"
             )
         except (DomainNotLoadedError, CapabilityNotActiveError) as e:
             health_lines.append(f"<span style='color:#f59e0b'>combat.log 未激活 ({type(e).__name__})</span>")

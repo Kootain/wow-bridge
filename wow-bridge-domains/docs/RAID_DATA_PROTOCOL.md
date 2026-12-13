@@ -263,6 +263,14 @@ flowchart TB
   "spell_braces": true,
   "item_braces": true,
   "dropped_in_addon": 0,
+  "queue_depth": 0,
+  "queue_peak": 42,
+  "queue_lag_ms": 0,
+  "e2e_lag_ms": 18,
+  "e2e_lag_p95_ms": 45,
+  "lines_per_sec": 34,
+  "lost_total": 0,
+  "congestion": "ok",
   "last_seq": 1024,
   "available": true,
   "complete": true
@@ -271,6 +279,7 @@ flowchart TB
 > **新增体检字段**：`unit_braces`、`spell_braces`、`item_braces`（对应游戏内「格式 → 显示括号」三项）。桌面端建议在启动时体检：
 > - 必须满足 `enabled == true`、`timestamp == false`、`full_text == false`、`unit_braces && spell_braces && item_braces == true`；
 > - 若 `dropped_in_addon` 增长或事件 `lost > 0`，外部状态机应标记 `degraded = true`（提示可能漏事件）。
+> - **实时排队与延迟观测**：`queue_depth` / `queue_peak` / `queue_lag_ms` 来自插件同源 `GetTime()` 时钟（精确到 1ms）；`e2e_lag_ms` / `e2e_lag_p95_ms` / `lines_per_sec` / `lost_total` 由 `wd-core` 实时聚合；`congestion` 分为 `"ok"`、`"elevated"`（`queue_depth>=28` 或 `queue_lag>=250ms` 或 `e2e>=350ms`）与 `"congested"`（`queue_depth>=200` 或 `queue_lag>=800ms` 或 `e2e>=1000ms` 或近期发生丢行/溢出），状态跃迁时守护进程自动打 `WARN`/`INFO` 日志。
 
 ---
 

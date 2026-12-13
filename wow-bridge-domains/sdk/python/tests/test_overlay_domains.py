@@ -136,7 +136,9 @@ def test_raid_tab_renders_boss_group_events_and_wildcard_log(inspector):
         "enabled": True, "filter_index": 3, "filter_name": "Raid",
         "enabled_events_count": 14, "unit_icons": False, "timestamp": False, "full_text": False,
         "unit_braces": True, "spell_braces": True, "item_braces": True,
-        "dropped_in_addon": 0, "last_seq": 42, "available": True, "complete": True,
+        "dropped_in_addon": 0, "queue_depth": 35, "queue_peak": 60, "queue_lag_ms": 260,
+        "e2e_lag_ms": 290, "e2e_lag_p95_ms": 340, "lines_per_sec": 120, "lost_total": 0,
+        "congestion": "elevated", "last_seq": 42, "available": True, "complete": True,
     })
     bridge.set_state("domain.combat", "boss", {
         "available": True, "complete": True, "wow_ms": 100500,
@@ -199,6 +201,10 @@ def test_raid_tab_renders_boss_group_events_and_wildcard_log(inspector):
     assert "Kootain Sundowner" in health_html
     assert "黑石塔" in health_html
     assert "括号 USI" in health_html
+    assert "排队" in health_html
+    assert "120</b> 条/s" in health_html
+    assert "队列=35(峰60)" in health_html
+    assert "E2E=290ms(p95 340ms)" in health_html
 
     boss_html = window._raid_boss_lbl.text()
     assert "达基萨斯将军" in boss_html

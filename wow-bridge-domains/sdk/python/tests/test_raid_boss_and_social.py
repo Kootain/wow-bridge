@@ -113,6 +113,14 @@ def test_enhanced_combat_log_and_boss_events() -> None:
             "item_braces": True,
             "timestamp": False,
             "full_text": False,
+            "queue_depth": 40,
+            "queue_peak": 120,
+            "queue_lag_ms": 280,
+            "e2e_lag_ms": 310,
+            "e2e_lag_p95_ms": 360,
+            "lines_per_sec": 180,
+            "lost_total": 2,
+            "congestion": "elevated",
             "last_seq": 100,
             "available": True,
             "complete": True,
@@ -123,6 +131,14 @@ def test_enhanced_combat_log_and_boss_events() -> None:
     assert combat.log.state.unit_braces is True
     assert combat.log.state.spell_braces is True
     assert combat.log.state.item_braces is True
+    assert combat.log.state.queue_depth == 40
+    assert combat.log.state.queue_peak == 120
+    assert combat.log.state.queue_lag_ms == 280
+    assert combat.log.state.e2e_lag_ms == 310
+    assert combat.log.state.e2e_lag_p95_ms == 360
+    assert combat.log.state.lines_per_sec == 180
+    assert combat.log.state.lost_total == 2
+    assert combat.log.state.congestion == "elevated"
 
     log_entries: list[CombatLogEntryEvent] = []
     encounters: list[EncounterEvent] = []
