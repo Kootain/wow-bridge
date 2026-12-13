@@ -218,7 +218,14 @@ API_AVAILABLE(macos(14.0))
 static bool activateGame(NSRunningApplication *app) {
     if (![app.bundleIdentifier isEqualToString:@"com.blizzard.worldofwarcraft"] || app.terminated) return false;
     if (app.hidden) [app unhide];
-    return app.active || [app activateWithOptions:0];
+    if (app.active || [app activateWithOptions:0]) return true;
+    NSURL *url = app.bundleURL;
+    if (!url) return false;
+    NSWorkspaceOpenConfiguration *options = NSWorkspaceOpenConfiguration.configuration;
+    options.activates = YES;
+    options.createsNewApplicationInstance = NO;
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:url configuration:options completionHandler:nil];
+    return true;
 }
 
 bool wb_focus_game(void) {

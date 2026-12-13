@@ -15,10 +15,17 @@ use crate::validate::PhysicalKey;
 const K_VK_ANSI_V: u16 = 0x09;
 const K_VK_RETURN: u16 = 0x24;
 const K_VK_ESCAPE: u16 = 0x35;
+const K_VK_COMMAND: u16 = 0x37;
+const K_VK_SHIFT: u16 = 0x38;
+const K_VK_OPTION: u16 = 0x3A;
+const K_VK_CONTROL: u16 = 0x3B;
 const K_VK_F10: u16 = 0x6D;
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
+const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
 const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
@@ -444,6 +451,7 @@ impl LeftButton {
 struct MacOsDriver {
     kill_switch_vk: u16,
     left_button: LeftButton,
+    active_modifiers: u64,
 }
 
 impl MacOsDriver {
@@ -451,6 +459,15 @@ impl MacOsDriver {
         Self {
             kill_switch_vk,
             left_button: LeftButton::Idle,
+            active_modifiers: 0,
+        }
+    }
+
+    fn modifier_vk_and_flag(modifier: KeyModifier) -> (u16, u64) {
+        match modifier {
+            KeyModifier::Shift => (K_VK_SHIFT, K_CG_EVENT_FLAG_MASK_SHIFT),
+            KeyModifier::Ctrl => (K_VK_CONTROL, K_CG_EVENT_FLAG_MASK_CONTROL),
+            KeyModifier::Alt => (K_VK_OPTION, K_CG_EVENT_FLAG_MASK_ALTERNATE),
         }
     }
 
@@ -534,15 +551,15 @@ impl LowLevelInput for MacOsDriver {
     }
 
     fn press_enter(&mut self) -> WbResult<()> {
-        Self::post_key_with_flags(K_VK_RETURN, true, None)?;
+        Self::post_key_with_flags(K_VK_RETURN, true, Some(0))?;
         std::thread::sleep(Duration::from_millis(15));
-        Self::post_key_with_flags(K_VK_RETURN, false, None)
+        Self::post_key_with_flags(K_VK_RETURN, false, Some(0))
     }
 
     fn press_escape(&mut self) -> WbResult<()> {
-        Self::post_key_with_flags(K_VK_ESCAPE, true, None)?;
+        Self::post_key_with_flags(K_VK_ESCAPE, true, Some(0))?;
         std::thread::sleep(Duration::from_millis(15));
-        Self::post_key_with_flags(K_VK_ESCAPE, false, None)
+        Self::post_key_with_flags(K_VK_ESCAPE, false, Some(0))
     }
 
     fn type_unicode_chunk(&mut self, chunk: &str) -> WbResult<()> {
@@ -559,6 +576,7 @@ impl LowLevelInput for MacOsDriver {
                 ));
             }
             let _down_guard = CfGuard(down.cast_const());
+            CGEventSetFlags(down, 0);
             CGEventKeyboardSetUnicodeString(down, utf16.len(), utf16.as_ptr());
             CGEventPost(K_CG_HID_EVENT_TAP, down);
 
@@ -569,6 +587,7 @@ impl LowLevelInput for MacOsDriver {
                 ));
             }
             let _up_guard = CfGuard(up.cast_const());
+            CGEventSetFlags(up, 0);
             CGEventKeyboardSetUnicodeString(up, utf16.len(), utf16.as_ptr());
             CGEventPost(K_CG_HID_EVENT_TAP, up);
         }
@@ -580,10 +599,12 @@ impl LowLevelInput for MacOsDriver {
     }
 
     fn press_paste(&mut self) -> WbResult<()> {
-        // Attach Command modifier directly to the V event so physical Command is never stuck down.
+        // Attach Command modifier directly to the V event, then post a cleared Command key-up
+        // so macOS HIDSystem does not retain Command in global modifier flags.
         Self::post_key_with_flags(K_VK_ANSI_V, true, Some(K_CG_EVENT_FLAG_MASK_COMMAND))?;
         std::thread::sleep(Duration::from_millis(15));
-        Self::post_key_with_flags(K_VK_ANSI_V, false, Some(K_CG_EVENT_FLAG_MASK_COMMAND))
+        Self::post_key_with_flags(K_VK_ANSI_V, false, Some(K_CG_EVENT_FLAG_MASK_COMMAND))?;
+        Self::post_key_with_flags(K_VK_COMMAND, false, Some(0))
     }
 
     fn move_cursor(&mut self, x: i32, y: i32) -> WbResult<()> {
@@ -615,39 +636,35 @@ impl LowLevelInput for MacOsDriver {
     }
 
     fn modifier_down(&mut self, modifier: KeyModifier) -> WbResult<()> {
-        let vk = match modifier {
-            KeyModifier::Shift => 0x38, // kVK_Shift
-            KeyModifier::Ctrl => 0x3B,  // kVK_Control
-            KeyModifier::Alt => 0x3A,   // kVK_Option
-        };
-        Self::post_key_with_flags(vk, true, None)
+        let (vk, flag) = Self::modifier_vk_and_flag(modifier);
+        self.active_modifiers |= flag;
+        Self::post_key_with_flags(vk, true, Some(self.active_modifiers))
     }
 
     fn modifier_up(&mut self, modifier: KeyModifier) -> WbResult<()> {
-        let vk = match modifier {
-            KeyModifier::Shift => 0x38,
-            KeyModifier::Ctrl => 0x3B,
-            KeyModifier::Alt => 0x3A,
-        };
-        Self::post_key_with_flags(vk, false, None)
+        let (vk, flag) = Self::modifier_vk_and_flag(modifier);
+        self.active_modifiers &= !flag;
+        Self::post_key_with_flags(vk, false, Some(self.active_modifiers))
     }
 
     fn key_down(&mut self, key: PhysicalKey) -> WbResult<()> {
-        Self::post_key_with_flags(key.mac_keycode, true, None)
+        Self::post_key_with_flags(key.mac_keycode, true, Some(self.active_modifiers))
     }
 
     fn key_up(&mut self, key: PhysicalKey) -> WbResult<()> {
-        Self::post_key_with_flags(key.mac_keycode, false, None)
+        Self::post_key_with_flags(key.mac_keycode, false, Some(self.active_modifiers))
     }
 
     fn release_all_inputs(&mut self) {
+        self.active_modifiers = 0;
         let _ = self.mouse_left_up();
-        let _ = Self::post_key_with_flags(0x38, false, None);
-        let _ = Self::post_key_with_flags(0x3B, false, None);
-        let _ = Self::post_key_with_flags(0x3A, false, None);
-        let _ = Self::post_key_with_flags(K_VK_ANSI_V, false, None);
-        let _ = Self::post_key_with_flags(K_VK_RETURN, false, None);
-        let _ = Self::post_key_with_flags(K_VK_ESCAPE, false, None);
+        let _ = Self::post_key_with_flags(K_VK_COMMAND, false, Some(0));
+        let _ = Self::post_key_with_flags(K_VK_SHIFT, false, Some(0));
+        let _ = Self::post_key_with_flags(K_VK_CONTROL, false, Some(0));
+        let _ = Self::post_key_with_flags(K_VK_OPTION, false, Some(0));
+        let _ = Self::post_key_with_flags(K_VK_ANSI_V, false, Some(0));
+        let _ = Self::post_key_with_flags(K_VK_RETURN, false, Some(0));
+        let _ = Self::post_key_with_flags(K_VK_ESCAPE, false, Some(0));
     }
 }
 

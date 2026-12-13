@@ -4,7 +4,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc as tokio_mpsc;
-use tracing::debug;
+use tracing::{debug, info, warn};
 use wb_types::capture::Region;
 use wb_types::input::{ClickTarget, KeyPressSpec, UplinkInjector, UplinkMode};
 use wb_types::proto::ResponseStatus;
@@ -14,6 +14,16 @@ use crate::optical::OpticalTelemetry;
 
 const FOCUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const KILL_SWITCH_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const ORPHANED_CHAT_OPEN_GRACE: Duration = Duration::from_millis(400);
+const ORPHANED_CHAT_CLOSE_TIMEOUT: Duration = Duration::from_millis(350);
+const ORPHANED_CHAT_RETRY_COOLDOWN: Duration = Duration::from_millis(1500);
+const MAX_ORPHANED_CHAT_DISMISS_ATTEMPTS: u8 = 3;
+
+#[derive(Debug, Clone, Copy)]
+struct OrphanedChatState {
+    armed_at: Instant,
+    seen_open: bool,
+}
 
 /// Lock-free live safety gate shared between the optical capture loop and the dedicated
 /// [`UplinkWorker`] OS thread.
@@ -30,6 +40,8 @@ pub struct LiveUplinkGate {
     foreground_ok: AtomicBool,
     beacon_locked: AtomicBool,
     chat_open: AtomicBool,
+    orphaned_chat_armed: AtomicBool,
+    orphaned_chat_state: Mutex<Option<OrphanedChatState>>,
     shutdown: AtomicBool,
     kill_switch_pressed: AtomicBool,
     queue_depth: AtomicUsize,
@@ -52,6 +64,8 @@ impl LiveUplinkGate {
             foreground_ok: AtomicBool::new(false),
             beacon_locked: AtomicBool::new(false),
             chat_open: AtomicBool::new(false),
+            orphaned_chat_armed: AtomicBool::new(false),
+            orphaned_chat_state: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             kill_switch_pressed: AtomicBool::new(false),
             queue_depth: AtomicUsize::new(0),
@@ -75,7 +89,11 @@ impl LiveUplinkGate {
             && !self.paused.load(Ordering::Acquire)
             && !self.shutdown.load(Ordering::Acquire)
             && !self.is_kill_switch_pressed()
-            && self.optical_chat_open() != Some(true)
+            && (self.optical_chat_open() != Some(true) || self.has_orphaned_chat())
+    }
+
+    fn ready_for_command_or_dismiss(&self) -> bool {
+        self.check_ready_for_typing(true) || self.check_ready_for_orphaned_chat_dismiss()
     }
 
     // Run on the capture thread so the OS receives the same window the decoder tracks.
@@ -93,7 +111,7 @@ impl LiveUplinkGate {
     // Called once per incoming game command. Per-chunk checks and continuations
     // only observe focus, so switching apps mid-command immediately stops input.
     fn prepare_command(&self, deadline: Instant, kill_pressed: impl Fn() -> bool) -> WbResult<()> {
-        if !self.may_request_focus() || kill_pressed() || self.check_ready_for_typing(true) {
+        if !self.may_request_focus() || kill_pressed() || self.ready_for_command_or_dismiss() {
             return Ok(());
         }
         let (reply, result) = std_mpsc::sync_channel(1);
@@ -107,7 +125,7 @@ impl LiveUplinkGate {
                     Err(std_mpsc::TryRecvError::Empty) => {}
                 }
             }
-            if accepted && self.check_ready_for_typing(true) {
+            if accepted && self.ready_for_command_or_dismiss() {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -140,16 +158,81 @@ impl LiveUplinkGate {
     }
 
     pub fn update_telemetry(&self, tel: &OpticalTelemetry) {
+        let locked = tel.lock_state == wb_types::tray::LockState::Locked;
         self.foreground_ok
             .store(tel.foreground_ok, Ordering::Release);
-        self.beacon_locked.store(
-            tel.lock_state == wb_types::tray::LockState::Locked,
-            Ordering::Release,
-        );
+        self.beacon_locked.store(locked, Ordering::Release);
         self.chat_open.store(tel.chat_open, Ordering::Release);
+        self.sync_orphaned_chat_with_optical(locked, tel.chat_open);
         if let Ok(mut guard) = self.client_rect.write() {
             *guard = tel.client_rect;
         }
+    }
+
+    pub fn mark_orphaned_chat(&self) {
+        let seen_open =
+            self.beacon_locked.load(Ordering::Acquire) && self.chat_open.load(Ordering::Acquire);
+        *self.orphaned_chat_state.lock().unwrap() = Some(OrphanedChatState {
+            armed_at: Instant::now(),
+            seen_open,
+        });
+        self.orphaned_chat_armed.store(true, Ordering::Release);
+        warn!(
+            seen_open,
+            "uplink aborted after opening WoW chat box; arming automatic Escape recovery"
+        );
+    }
+
+    pub fn clear_orphaned_chat(&self) {
+        if self.orphaned_chat_armed.swap(false, Ordering::AcqRel) {
+            *self.orphaned_chat_state.lock().unwrap() = None;
+        }
+    }
+
+    pub fn has_orphaned_chat(&self) -> bool {
+        self.orphaned_chat_armed.load(Ordering::Acquire)
+    }
+
+    fn sync_orphaned_chat_with_optical(&self, locked: bool, chat_open: bool) {
+        if !self.orphaned_chat_armed.load(Ordering::Acquire) || !locked {
+            return;
+        }
+        let mut guard = self.orphaned_chat_state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            self.orphaned_chat_armed.store(false, Ordering::Release);
+            return;
+        };
+        if chat_open {
+            state.seen_open = true;
+        } else if state.seen_open || state.armed_at.elapsed() >= ORPHANED_CHAT_OPEN_GRACE {
+            *guard = None;
+            self.orphaned_chat_armed.store(false, Ordering::Release);
+        }
+    }
+
+    /// Strict readiness check for automatically dismissing a WoW chat box that `wb-daemon`
+    /// itself opened before aborting mid-flight. Never triggers for human-opened chat boxes.
+    pub fn check_ready_for_orphaned_chat_dismiss(&self) -> bool {
+        if !self.orphaned_chat_armed.load(Ordering::Acquire)
+            || self.paused.load(Ordering::Acquire)
+            || self.shutdown.load(Ordering::Acquire)
+            || self.is_kill_switch_pressed()
+            || !self.foreground_ok.load(Ordering::Acquire)
+            || !self.beacon_locked.load(Ordering::Acquire)
+            || !self.chat_open.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if !self.interactive.load(Ordering::Acquire)
+            && !self.focus_on_command.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if self.native_foreground_probe && !live_os_foreground_matches(&self.expected_window_title)
+        {
+            return false;
+        }
+        true
     }
 
     /// Live optical `CHAT_OPEN` state when the Control Beacon is locked (`None` when unlocked).
@@ -324,84 +407,103 @@ impl UplinkWorker {
 
         let handle = std::thread::Builder::new()
             .name("wb-uplink-worker".into())
-            .spawn(move || loop {
-                // Keep kill-switch state fresh even when idle.
-                let ks = injector.is_kill_switch_pressed();
-                worker_gate
-                    .kill_switch_pressed
-                    .store(ks, Ordering::Release);
+            .spawn(move || {
+                let mut dismiss_tracker = OrphanedChatDismissTracker::default();
+                loop {
+                    // Keep kill-switch state fresh even when idle.
+                    let ks = injector.is_kill_switch_pressed();
+                    worker_gate
+                        .kill_switch_pressed
+                        .store(ks, Ordering::Release);
 
-                let job = match job_rx.recv_timeout(KILL_SWITCH_POLL_INTERVAL) {
-                    Ok(j) => j,
-                    Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
-                };
+                    // If a previous SendLine aborted after opening WoW's chat box, clear our own
+                    // orphaned chat box as soon as WoW is safely locked in the foreground again.
+                    maybe_dismiss_orphaned_chat(
+                        injector.as_mut(),
+                        &worker_gate,
+                        &mut dismiss_tracker,
+                    );
 
-                match job {
-                    WorkerJob::SendLines {
-                        call_id,
-                        kind,
-                        lines,
-                        incoming_command,
-                    } => {
-                        let t0 = Instant::now();
-                        let ready = if incoming_command {
-                            worker_gate.prepare_command(t0 + FOCUS_TIMEOUT, || {
-                                injector.is_kill_switch_pressed()
-                            })
-                        } else {
-                            Ok(())
-                        };
-                        let res = ready
-                            .and_then(|()| execute_lines(injector.as_mut(), &worker_gate, &lines));
-                        let inject_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                        worker_gate.queue_depth.fetch_sub(1, Ordering::AcqRel);
-                        let _ = out_tx.send(WorkerOutcome {
+                    let job = match job_rx.recv_timeout(KILL_SWITCH_POLL_INTERVAL) {
+                        Ok(j) => j,
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+
+                    match job {
+                        WorkerJob::SendLines {
                             call_id,
                             kind,
-                            result: res,
-                            status_override: None,
-                            inject_ms,
-                        });
-                    }
-                    WorkerJob::Click { call_id, target } => {
-                        let t0 = Instant::now();
-                        let res = execute_click(injector.as_mut(), &worker_gate, target);
-                        let inject_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                        worker_gate.queue_depth.fetch_sub(1, Ordering::AcqRel);
-                        let _ = out_tx.send(WorkerOutcome {
+                            lines,
+                            incoming_command,
+                        } => {
+                            let t0 = Instant::now();
+                            let ready = if incoming_command {
+                                worker_gate.prepare_command(t0 + FOCUS_TIMEOUT, || {
+                                    injector.is_kill_switch_pressed()
+                                })
+                            } else {
+                                Ok(())
+                            };
+                            if ready.is_ok() {
+                                maybe_dismiss_orphaned_chat(
+                                    injector.as_mut(),
+                                    &worker_gate,
+                                    &mut dismiss_tracker,
+                                );
+                            }
+                            let res = ready.and_then(|()| {
+                                execute_lines(injector.as_mut(), &worker_gate, &lines)
+                            });
+                            let inject_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                            worker_gate.queue_depth.fetch_sub(1, Ordering::AcqRel);
+                            let _ = out_tx.send(WorkerOutcome {
+                                call_id,
+                                kind,
+                                result: res,
+                                status_override: None,
+                                inject_ms,
+                            });
+                        }
+                        WorkerJob::Click { call_id, target } => {
+                            let t0 = Instant::now();
+                            let res = execute_click(injector.as_mut(), &worker_gate, target);
+                            let inject_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                            worker_gate.queue_depth.fetch_sub(1, Ordering::AcqRel);
+                            let _ = out_tx.send(WorkerOutcome {
+                                call_id,
+                                kind: JobKind::HardwareClick,
+                                result: res,
+                                status_override: None,
+                                inject_ms,
+                            });
+                        }
+                        WorkerJob::PressKey {
                             call_id,
-                            kind: JobKind::HardwareClick,
-                            result: res,
-                            status_override: None,
-                            inject_ms,
-                        });
-                    }
-                    WorkerJob::PressKey {
-                        call_id,
-                        spec,
-                        deadline,
-                    } => {
-                        let t0 = Instant::now();
-                        let (res, status_override) =
-                            execute_key(injector.as_mut(), &worker_gate, &spec, deadline);
-                        let inject_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                        worker_gate.queue_depth.fetch_sub(1, Ordering::AcqRel);
-                        let _ = out_tx.send(WorkerOutcome {
-                            call_id,
-                            kind: JobKind::KeyPress,
-                            result: res,
-                            status_override,
-                            inject_ms,
-                        });
-                    }
-                    WorkerJob::ReleaseAll => {
-                        injector.release_all();
-                    }
-                    WorkerJob::Shutdown => {
-                        injector.release_all();
-                        debug!("wb-uplink-worker exiting cleanly");
-                        break;
+                            spec,
+                            deadline,
+                        } => {
+                            let t0 = Instant::now();
+                            let (res, status_override) =
+                                execute_key(injector.as_mut(), &worker_gate, &spec, deadline);
+                            let inject_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                            worker_gate.queue_depth.fetch_sub(1, Ordering::AcqRel);
+                            let _ = out_tx.send(WorkerOutcome {
+                                call_id,
+                                kind: JobKind::KeyPress,
+                                result: res,
+                                status_override,
+                                inject_ms,
+                            });
+                        }
+                        WorkerJob::ReleaseAll => {
+                            injector.release_all();
+                        }
+                        WorkerJob::Shutdown => {
+                            injector.release_all();
+                            debug!("wb-uplink-worker exiting cleanly");
+                            break;
+                        }
                     }
                 }
             })
@@ -491,6 +593,86 @@ impl Drop for UplinkWorker {
     }
 }
 
+#[derive(Default)]
+struct OrphanedChatDismissTracker {
+    last_attempt: Option<Instant>,
+    attempts: u8,
+}
+
+fn maybe_dismiss_orphaned_chat(
+    injector: &mut dyn UplinkInjector,
+    gate: &LiveUplinkGate,
+    tracker: &mut OrphanedChatDismissTracker,
+) {
+    if !gate.has_orphaned_chat() {
+        tracker.attempts = 0;
+        tracker.last_attempt = None;
+        return;
+    }
+    if gate.optical_chat_open() == Some(false) {
+        gate.sync_orphaned_chat_with_optical(true, false);
+        if !gate.has_orphaned_chat() {
+            tracker.attempts = 0;
+            tracker.last_attempt = None;
+        }
+        return;
+    }
+    if !gate.check_ready_for_orphaned_chat_dismiss() {
+        return;
+    }
+    if let Some(last) = tracker.last_attempt {
+        if last.elapsed() < ORPHANED_CHAT_RETRY_COOLDOWN {
+            return;
+        }
+    }
+
+    tracker.last_attempt = Some(Instant::now());
+    tracker.attempts = tracker.attempts.saturating_add(1);
+    let spec = KeyPressSpec {
+        key: "escape".into(),
+        modifiers: vec![],
+        hold_ms: 25,
+    };
+    if let Err(err) = injector.press_key(&spec, &mut || gate.check_ready_for_orphaned_chat_dismiss())
+    {
+        debug!(error = %err, attempt = tracker.attempts, "orphaned chat Escape press aborted");
+        return;
+    }
+
+    let deadline = Instant::now() + ORPHANED_CHAT_CLOSE_TIMEOUT;
+    while Instant::now() < deadline {
+        if gate.optical_chat_open() == Some(false) {
+            gate.clear_orphaned_chat();
+            tracker.attempts = 0;
+            tracker.last_attempt = None;
+            info!("dismissed orphaned WoW chat box after mid-flight uplink abort");
+            return;
+        }
+        if gate.shutdown.load(Ordering::Acquire)
+            || gate.paused.load(Ordering::Acquire)
+            || injector.is_kill_switch_pressed()
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    if tracker.attempts >= MAX_ORPHANED_CHAT_DISMISS_ATTEMPTS {
+        gate.clear_orphaned_chat();
+        tracker.attempts = 0;
+        tracker.last_attempt = None;
+        warn!(
+            attempts = MAX_ORPHANED_CHAT_DISMISS_ATTEMPTS,
+            "failed to dismiss orphaned WoW chat box; disarming recovery"
+        );
+    } else {
+        warn!(
+            attempt = tracker.attempts,
+            "WoW chat box still open after Escape recovery attempt; will retry"
+        );
+    }
+}
+
 fn execute_lines(
     injector: &mut dyn UplinkInjector,
     gate: &LiveUplinkGate,
@@ -500,12 +682,19 @@ fn execute_lines(
         if gate.mode() != UplinkMode::Interactive {
             return Err(WbError::UplinkDisabled);
         }
-        let mut first_check = true;
-        injector.send_command_line(line, &mut || {
-            let before_open = first_check;
-            first_check = false;
-            gate.check_ready_for_typing(before_open)
-        })?;
+        let mut check_calls = 0usize;
+        let res = injector.send_command_line(line, &mut || {
+            check_calls += 1;
+            gate.check_ready_for_typing(check_calls == 1)
+        });
+        if let Err(err) = res {
+            // The first check_ready() runs before pressing Enter; any failure after a 2nd check
+            // means Enter was already sent and WoW's chat box may be left open.
+            if check_calls >= 2 {
+                gate.mark_orphaned_chat();
+            }
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -798,6 +987,179 @@ mod tests {
         assert_eq!(second.kind, JobKind::KeyPress);
         assert_eq!(second.status_override, Some(ResponseStatus::Expired));
         assert!(second.result.is_err());
+
+        worker.shutdown();
+    }
+
+    struct EscapeTrackingInjector {
+        gate: Arc<LiveUplinkGate>,
+        escapes: Arc<AtomicUsize>,
+        abort_after_open: Arc<AtomicBool>,
+    }
+
+    impl UplinkInjector for EscapeTrackingInjector {
+        fn injector_name(&self) -> &'static str {
+            "escape-tracking-test"
+        }
+
+        fn send_command_line(
+            &mut self,
+            _line: &str,
+            check_ready: &mut dyn FnMut() -> bool,
+        ) -> WbResult<()> {
+            if !check_ready() {
+                return Err(WbError::UplinkAborted("not ready at open".into()));
+            }
+            // Simulate Enter opening WoW's chat box.
+            self.gate.chat_open.store(true, Ordering::Release);
+            if self.abort_after_open.swap(false, Ordering::AcqRel) {
+                let _ = check_ready();
+                return Err(WbError::UplinkAborted("lost focus before paste".into()));
+            }
+            if !check_ready() {
+                return Err(WbError::UplinkAborted("lost focus before submit".into()));
+            }
+            self.gate.chat_open.store(false, Ordering::Release);
+            Ok(())
+        }
+
+        fn click_client_ratio(
+            &mut self,
+            _target: ClickTarget,
+            _check_ready: &mut dyn FnMut() -> bool,
+        ) -> WbResult<()> {
+            Ok(())
+        }
+
+        fn press_key(
+            &mut self,
+            spec: &KeyPressSpec,
+            check_ready: &mut dyn FnMut() -> bool,
+        ) -> WbResult<()> {
+            if !check_ready() {
+                return Err(WbError::UplinkAborted("key press not ready".into()));
+            }
+            if spec.key.eq_ignore_ascii_case("escape") {
+                self.escapes.fetch_add(1, Ordering::AcqRel);
+                self.gate.chat_open.store(false, Ordering::Release);
+            }
+            Ok(())
+        }
+
+        fn is_kill_switch_pressed(&self) -> bool {
+            false
+        }
+
+        fn release_all(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn orphaned_chat_from_mid_flight_abort_is_dismissed_once_wow_relocks() {
+        let gate = LiveUplinkGate::new(UplinkMode::Interactive, String::new(), false);
+        gate.set_focus_on_command(true);
+        gate.set_foreground_ok(true);
+        gate.set_beacon_locked(true);
+
+        let escapes = Arc::new(AtomicUsize::new(0));
+        let abort_after_open = Arc::new(AtomicBool::new(true));
+        let inj = Box::new(EscapeTrackingInjector {
+            gate: Arc::clone(&gate),
+            escapes: Arc::clone(&escapes),
+            abort_after_open: Arc::clone(&abort_after_open),
+        });
+        let (mut worker, mut out_rx) = UplinkWorker::spawn(inj, Arc::clone(&gate));
+
+        // 1. Mid-flight abort after opening chat leaves chat_open=true and arms orphaned_chat.
+        // Simulate focus loss right as it aborts so idle recovery waits until re-lock.
+        gate.set_beacon_locked(false);
+        gate.set_beacon_locked(true);
+        worker
+            .enqueue_lines(1, JobKind::Query, vec!["/wb9 q 1 test".into()], true)
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(outcome.result.is_err());
+
+        // Even if WriteArbiter flips daemon back to ReadOnly while focus_on_command is enabled,
+        // the worker idle loop must send a single Escape and clear chat_open + orphaned_chat.
+        gate.set_mode(UplinkMode::ReadOnly);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while gate.optical_chat_open() != Some(false) || gate.has_orphaned_chat() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("orphaned chat box was not dismissed");
+        assert_eq!(escapes.load(Ordering::Acquire), 1);
+
+        // 2. Subsequent command succeeds cleanly in Interactive mode.
+        gate.set_mode(UplinkMode::Interactive);
+        worker
+            .enqueue_lines(2, JobKind::Query, vec!["/wb9 q 2 test".into()], true)
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(second.result.is_ok());
+        assert_eq!(escapes.load(Ordering::Acquire), 1);
+
+        // 3. A human-opened chat box (orphaned_chat == false) must NEVER receive Escape.
+        gate.update_telemetry(&OpticalTelemetry {
+            lock_state: wb_types::tray::LockState::Locked,
+            foreground_ok: true,
+            chat_open: true,
+            ..OpticalTelemetry::default()
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(escapes.load(Ordering::Acquire), 1);
+        assert_eq!(gate.optical_chat_open(), Some(true));
+
+        worker.shutdown();
+    }
+
+    #[tokio::test]
+    async fn manual_chat_close_disarms_orphaned_chat_without_sending_escape() {
+        let gate = LiveUplinkGate::new(UplinkMode::Interactive, String::new(), false);
+        gate.set_focus_on_command(true);
+        gate.set_foreground_ok(false);
+        gate.set_beacon_locked(true);
+        gate.chat_open.store(true, Ordering::Release);
+        gate.mark_orphaned_chat();
+
+        let escapes = Arc::new(AtomicUsize::new(0));
+        let inj = Box::new(EscapeTrackingInjector {
+            gate: Arc::clone(&gate),
+            escapes: Arc::clone(&escapes),
+            abort_after_open: Arc::new(AtomicBool::new(false)),
+        });
+        let (mut worker, _out_rx) = UplinkWorker::spawn(inj, Arc::clone(&gate));
+
+        // While WoW is unfocused, no Escape may be sent.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(escapes.load(Ordering::Acquire), 0);
+        assert!(gate.has_orphaned_chat());
+
+        // User closes chat manually; telemetry reports chat_open=false, disarming recovery.
+        gate.update_telemetry(&OpticalTelemetry {
+            lock_state: wb_types::tray::LockState::Locked,
+            foreground_ok: true,
+            chat_open: false,
+            ..OpticalTelemetry::default()
+        });
+        assert!(!gate.has_orphaned_chat());
+
+        // Later human-opened chat must NOT receive Escape.
+        gate.update_telemetry(&OpticalTelemetry {
+            lock_state: wb_types::tray::LockState::Locked,
+            foreground_ok: true,
+            chat_open: true,
+            ..OpticalTelemetry::default()
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(escapes.load(Ordering::Acquire), 0);
 
         worker.shutdown();
     }
